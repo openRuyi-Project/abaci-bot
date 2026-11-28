@@ -1916,8 +1916,11 @@ public class GitHubWebhookProcessorTests
             TimeProvider? timeProvider = null,
             IBotIdentityProvider? botIdentity = null,
             IWebhookDispatcher? dispatcher = null,
-            IOpenPullRequestInventoryGateway? prInventoryGateway = null)
-            : base(github, config, pipeline, lockManager, mutexEngine, artifactService: artifactService, abiDiffService: abiDiffService, timeProvider: timeProvider, botIdentity: botIdentity, dispatcher: dispatcher, prInventoryGateway: prInventoryGateway)
+            IOpenPullRequestInventoryGateway? prInventoryGateway = null,
+            IWebhookInboxStore? inboxStore = null,
+            RuntimeHealthState? runtimeHealth = null,
+            IWebhookDeferredReplaySink? deferredReplaySink = null)
+            : base(github, config, pipeline, lockManager, mutexEngine, artifactService: artifactService, abiDiffService: abiDiffService, timeProvider: timeProvider, botIdentity: botIdentity, dispatcher: dispatcher, prInventoryGateway: prInventoryGateway, inboxStore: inboxStore, runtimeHealth: runtimeHealth, deferredReplaySink: deferredReplaySink)
         {
             _testGithub = github;
         }
@@ -3736,6 +3739,659 @@ public class GitHubWebhookProcessorTests
             processor.DeserializeWebhookEvent(
                 new WebhookHeaders { Event = "workflow_run", Delivery = "delivery-r74-invalid" },
                 "{not-valid-json"));
+    }
+
+    [Fact]
+    public async Task ProcessWorkflowRun_WhenArtifactDownloadOrComparisonThrowsOuterException_AppliesStatusAbiUnverifiedAndRecordsHealth()
+    {
+        var github = new FakeGitHubService();
+        github.RemoteLabels.Add(GitHubLabels.ImpactAbi);
+        github.RemoteLabels.Add(GitHubLabels.WorkflowReadyForReview);
+
+        var artifactService = Substitute.For<IArtifactService>();
+        var abiDiffService = Substitute.For<IAbiDiffService>();
+        var runtimeHealth = new RuntimeHealthState();
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "abaci_test_abi_outer_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var prRpm = Path.Combine(tempDir, "libgpg-error-1.61-999.or.x86_64.rpm");
+        await File.WriteAllBytesAsync(prRpm, SyntheticRpmBytesWithSharedLib);
+
+        try
+        {
+            artifactService.DownloadRunRpmArtifactsAsync("owner", "repo", 888L, Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult<IReadOnlyList<string>>(new[] { prRpm }));
+            artifactService.DownloadBaselineRpmAsync("libgpg-error", Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<CancellationToken>())
+                .Returns<Task<string?>>(_ => throw new HttpRequestException("502 Bad Gateway"));
+
+            var config = new ConfigurationManager { ["GitHubApp:TeamName"] = "captains" };
+            var mutexEngine = new abaci_bot.Pipelines.LabelMutexEngine();
+            var abiModule = new AbiComplianceModule(
+                abiDiffService,
+                Microsoft.Extensions.Options.Options.Create(new abaci_bot.Options.AbiComplianceOptions()));
+            var pipeline = new abaci_bot.Pipelines.PullRequestPipeline(
+                new abaci_bot.Pipelines.IPullRequestModule[] { abiModule }, mutexEngine, github);
+            var processor = new TestGitHubWebhookProcessor(
+                github,
+                config,
+                pipeline,
+                new abaci_bot.Pipelines.PullRequestLockManager(),
+                mutexEngine,
+                artifactService: artifactService,
+                abiDiffService: abiDiffService,
+                runtimeHealth: runtimeHealth);
+
+            var payload = CreateWorkflowRunEvent(888L, "success", 42);
+            await processor.ProcessWorkflowRunAsync(payload, WorkflowRunAction.Completed);
+
+            Assert.Contains($"add:{GitHubLabels.StatusAbiUnverified}", github.LabelOperations);
+            Assert.NotNull(runtimeHealth.GetLastError().LastError);
+            Assert.Contains("502 Bad Gateway", runtimeHealth.GetLastError().LastError, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task DurableInbox_PersistsBeforeAck_PreservesAcrossShutdown_AndReplaysOnRestart()
+    {
+        var inboxDir = Path.Combine(Path.GetTempPath(), $"abaci_r84_replay_{Guid.NewGuid():N}");
+        try
+        {
+            var inboxStore = new FileWebhookInboxStore(inboxDir, maxCapacity: 16, maxInboxBytes: 1024 * 1024);
+            var enteredFirstRun = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var config = new ConfigurationManager { ["GitHubApp:TeamName"] = "captains" };
+            var mutex = new abaci_bot.Pipelines.LabelMutexEngine();
+            var lockMgr = new abaci_bot.Pipelines.PullRequestLockManager();
+
+            // 1. First host receives webhook, persists to inbox, starts processing, then shuts down via host cancellation.
+            var github1 = Substitute.For<IGitHubService>();
+            github1.GetPullRequestAsync("owner", "repo", 42, Arg.Any<CancellationToken>())
+                .Returns(async ci =>
+                {
+                    enteredFirstRun.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ci.ArgAt<CancellationToken>(3));
+                    return (OctokitPullRequest?)new OctokitPullRequest();
+                });
+            var pipeline1 = new abaci_bot.Pipelines.PullRequestPipeline(
+                new abaci_bot.Pipelines.IPullRequestModule[] { new WorkflowStateModule() }, mutex, github1);
+            using var dispatcher1 = new WebhookDispatcher(capacity: 8, maxConcurrency: 1, maxAttempts: 1, inboxStore: inboxStore);
+            await dispatcher1.StartAsync(CancellationToken.None);
+            var processor1 = new TestGitHubWebhookProcessor(
+                github1, config, pipeline1, lockMgr, mutex, dispatcher: dispatcher1, inboxStore: inboxStore);
+
+            var link = new { href = "https://api.github.com/repos/owner/repo/pulls/42" };
+            var user = new
+            {
+                login = "alice",
+                id = 1L,
+                avatar_url = "https://avatars.githubusercontent.com/u/1",
+                url = "https://api.github.com/users/alice",
+                type = "User"
+            };
+            var repoOwner = new
+            {
+                login = "owner",
+                id = 2L,
+                avatar_url = "https://avatars.githubusercontent.com/u/2",
+                url = "https://api.github.com/users/owner",
+                type = "Organization"
+            };
+            var repo = new
+            {
+                id = 1L,
+                node_id = "R_1",
+                name = "repo",
+                full_name = "owner/repo",
+                @private = false,
+                owner = repoOwner,
+                html_url = "https://github.com/owner/repo",
+                url = "https://api.github.com/repos/owner/repo"
+            };
+            var prJson = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                action = "opened",
+                number = 42L,
+                pull_request = new
+                {
+                    url = "https://api.github.com/repos/owner/repo/pulls/42",
+                    id = 100L,
+                    node_id = "PR_42",
+                    html_url = "https://github.com/owner/repo/pull/42",
+                    diff_url = "https://github.com/owner/repo/pull/42.diff",
+                    patch_url = "https://github.com/owner/repo/pull/42.patch",
+                    issue_url = "https://api.github.com/repos/owner/repo/issues/42",
+                    commits_url = "https://api.github.com/repos/owner/repo/pulls/42/commits",
+                    review_comments_url = "https://api.github.com/repos/owner/repo/pulls/42/comments",
+                    review_comment_url = "https://api.github.com/repos/owner/repo/pulls/comments{/number}",
+                    comments_url = "https://api.github.com/repos/owner/repo/issues/42/comments",
+                    statuses_url = "https://api.github.com/repos/owner/repo/statuses/sha-r84-replay",
+                    number = 42L,
+                    state = "open",
+                    title = "feat: durable test",
+                    draft = false,
+                    user,
+                    assignees = Array.Empty<object>(),
+                    requested_reviewers = Array.Empty<object>(),
+                    requested_teams = Array.Empty<object>(),
+                    labels = Array.Empty<object>(),
+                    head = new { label = "alice:feat", @ref = "feat", sha = "sha-r84-replay", user, repo },
+                    @base = new { label = "owner:main", @ref = "main", sha = "base-sha", user, repo },
+                    _links = new
+                    {
+                        self = link,
+                        html = link,
+                        issue = link,
+                        comments = link,
+                        review_comments = link,
+                        review_comment = link,
+                        commits = link,
+                        statuses = link
+                    },
+                    author_association = "NONE",
+                    mergeable_state = "clean"
+                },
+                repository = repo,
+                sender = user
+            });
+            var headers = new WebhookHeaders { Event = "pull_request", Delivery = "del-crash-replay-1" };
+            var evt = processor1.DeserializeWebhookEvent(headers, prJson);
+            await processor1.ProcessWebhookAsync(headers, evt);
+
+            Assert.True(inboxStore.ContainsPending("del-crash-replay-1"));
+            await enteredFirstRun.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            using var immediateShutdown = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            await dispatcher1.StopAsync(immediateShutdown.Token);
+
+            // Persisted item MUST still exist on disk after forced shutdown.
+            Assert.True(inboxStore.ContainsPending("del-crash-replay-1"));
+
+            // 2. New daemon boots with WebhookInboxReplayService and finishes processing the unfinished delivery deterministically.
+            var replayCompleted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var trackingInboxStore = new SignalOnCompleteInboxStore(inboxStore, "del-crash-replay-1", replayCompleted);
+            var github2 = new FakeGitHubService();
+            var pipeline2 = new abaci_bot.Pipelines.PullRequestPipeline(
+                new abaci_bot.Pipelines.IPullRequestModule[] { new WorkflowStateModule() }, mutex, github2);
+            using var dispatcher2 = new WebhookDispatcher(capacity: 8, maxConcurrency: 1, maxAttempts: 1, inboxStore: trackingInboxStore);
+            await dispatcher2.StartAsync(CancellationToken.None);
+            var processor2 = new TestGitHubWebhookProcessor(
+                github2, config, pipeline2, lockMgr, mutex, dispatcher: dispatcher2, inboxStore: trackingInboxStore);
+            var replayService = new WebhookInboxReplayService(trackingInboxStore, processor2, dispatcher: dispatcher2);
+
+            await replayService.StartAsync(CancellationToken.None);
+            var completedId = await replayCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("del-crash-replay-1", completedId);
+
+            Assert.False(inboxStore.ContainsPending("del-crash-replay-1"));
+            Assert.Contains($"add:{GitHubLabels.WorkflowReadyForReview}", github2.LabelOperations);
+            await dispatcher2.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            if (Directory.Exists(inboxDir))
+            {
+                Directory.Delete(inboxDir, recursive: true);
+            }
+        }
+    }
+
+    private static string BuildValidPullRequestOpenedPayload(long prNumber, string headSha)
+    {
+        var link = new { href = $"https://api.github.com/repos/owner/repo/pulls/{prNumber}" };
+        var user = new
+        {
+            login = "alice",
+            id = 1L,
+            avatar_url = "https://avatars.githubusercontent.com/u/1",
+            url = "https://api.github.com/users/alice",
+            type = "User"
+        };
+        var repoOwner = new
+        {
+            login = "owner",
+            id = 2L,
+            avatar_url = "https://avatars.githubusercontent.com/u/2",
+            url = "https://api.github.com/users/owner",
+            type = "Organization"
+        };
+        var repo = new
+        {
+            id = 1L,
+            node_id = "R_1",
+            name = "repo",
+            full_name = "owner/repo",
+            @private = false,
+            owner = repoOwner,
+            html_url = "https://github.com/owner/repo",
+            url = "https://api.github.com/repos/owner/repo"
+        };
+
+        return System.Text.Json.JsonSerializer.Serialize(new
+        {
+            action = "opened",
+            number = prNumber,
+            pull_request = new
+            {
+                url = $"https://api.github.com/repos/owner/repo/pulls/{prNumber}",
+                id = 100L + prNumber,
+                node_id = $"PR_{prNumber}",
+                html_url = $"https://github.com/owner/repo/pull/{prNumber}",
+                diff_url = $"https://github.com/owner/repo/pull/{prNumber}.diff",
+                patch_url = $"https://github.com/owner/repo/pull/{prNumber}.patch",
+                issue_url = $"https://api.github.com/repos/owner/repo/issues/{prNumber}",
+                commits_url = $"https://api.github.com/repos/owner/repo/pulls/{prNumber}/commits",
+                review_comments_url = $"https://api.github.com/repos/owner/repo/pulls/{prNumber}/comments",
+                review_comment_url = "https://api.github.com/repos/owner/repo/pulls/comments{/number}",
+                comments_url = $"https://api.github.com/repos/owner/repo/issues/{prNumber}/comments",
+                statuses_url = $"https://api.github.com/repos/owner/repo/statuses/{headSha}",
+                number = prNumber,
+                state = "open",
+                title = $"feat: durable test {prNumber}",
+                draft = false,
+                user,
+                assignees = Array.Empty<object>(),
+                requested_reviewers = Array.Empty<object>(),
+                requested_teams = Array.Empty<object>(),
+                labels = Array.Empty<object>(),
+                head = new { label = "alice:feat", @ref = "feat", sha = headSha, user, repo },
+                @base = new { label = "owner:main", @ref = "main", sha = "base-sha", user, repo },
+                _links = new
+                {
+                    self = link,
+                    html = link,
+                    issue = link,
+                    comments = link,
+                    review_comments = link,
+                    review_comment = link,
+                    commits = link,
+                    statuses = link
+                },
+                author_association = "NONE",
+                mergeable_state = "clean"
+            },
+            repository = repo,
+            sender = user
+        });
+    }
+
+    [Fact]
+    public async Task ProcessWebhookAsync_WhenPersistedInboxEntryCannotEnqueue_PreservesInboxFileAndReturnsHttp2xx()
+    {
+        var inboxDir = Path.Combine(Path.GetTempPath(), $"abaci_r85_p1_4_{Guid.NewGuid():N}");
+        try
+        {
+            var inboxStore = new FileWebhookInboxStore(inboxDir, maxCapacity: 8, maxInboxBytes: 1024 * 1024);
+            var rejectingDispatcher = Substitute.For<IWebhookDispatcher>();
+            rejectingDispatcher.TryEnqueue(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<Func<CancellationToken, ValueTask>>(),
+                Arg.Any<Action?>(),
+                Arg.Any<Action?>(),
+                Arg.Any<Action<int, DateTimeOffset?>?>(),
+                Arg.Any<Action?>(),
+                Arg.Any<int>(),
+                Arg.Any<TimeSpan?>()).Returns(false);
+            rejectingDispatcher.TryEnqueue(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<Func<CancellationToken, ValueTask>>(),
+                Arg.Any<Action?>()).Returns(false);
+
+            var github = new FakeGitHubService();
+            var config = new ConfigurationManager { ["GitHubApp:TeamName"] = "captains" };
+            var mutex = new abaci_bot.Pipelines.LabelMutexEngine();
+            var lockMgr = new abaci_bot.Pipelines.PullRequestLockManager();
+            var pipeline = new abaci_bot.Pipelines.PullRequestPipeline(
+                new abaci_bot.Pipelines.IPullRequestModule[] { new WorkflowStateModule() }, mutex, github);
+            var processor = new TestGitHubWebhookProcessor(
+                github, config, pipeline, lockMgr, mutex, dispatcher: rejectingDispatcher, inboxStore: inboxStore);
+
+            var prJson = BuildValidPullRequestOpenedPayload(91L, "sha-p1-4");
+
+            var headers = new WebhookHeaders { Event = "pull_request", Delivery = "del-p1-4-preserve" };
+            var evt = processor.DeserializeWebhookEvent(headers, prJson);
+
+            // Must NOT throw WebhookDispatcherOverloadedException (503) and MUST keep inbox file intact.
+            await processor.ProcessWebhookAsync(headers, evt);
+            Assert.True(inboxStore.ContainsPending("del-p1-4-preserve"));
+        }
+        finally
+        {
+            if (Directory.Exists(inboxDir))
+            {
+                Directory.Delete(inboxDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task WebhookInboxReplayService_ReservesLiveHeadroom_DrainsDeferredAndQuarantinesExpiredEntries()
+    {
+        var inboxDir = Path.Combine(Path.GetTempPath(), $"abaci_r85_replay_budget_{Guid.NewGuid():N}");
+        try
+        {
+            var fakeTime = new TestFakeTimeProvider(new DateTimeOffset(2026, 11, 29, 0, 0, 0, TimeSpan.Zero));
+            var inboxStore = new FileWebhookInboxStore(inboxDir, maxCapacity: 16, maxInboxBytes: 1024 * 1024);
+
+            // 1 stale entry older than 72h, plus 4 fresh entries under Capacity=4, MaxConcurrency=2 (startup budget = 2)
+            inboxStore.TryPersist(new PersistedWebhookDelivery(
+                "del-stale", "pull_request", "pull_request.opened", new Dictionary<string, string>(),
+                BuildValidPullRequestOpenedPayload(1, "sha-1"), fakeTime.GetUtcNow().AddHours(-73)));
+            for (int i = 1; i <= 4; i++)
+            {
+                inboxStore.TryPersist(new PersistedWebhookDelivery(
+                    $"del-fresh-{i}", "pull_request", "pull_request.opened", new Dictionary<string, string>(),
+                    BuildValidPullRequestOpenedPayload(i + 1, $"sha-fresh-{i}"), fakeTime.GetUtcNow().AddMinutes(i)));
+            }
+
+            var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var github = Substitute.For<IGitHubService>();
+            github.GetPullRequestAsync("owner", "repo", Arg.Any<int>(), Arg.Any<CancellationToken>())
+                .Returns(async ci =>
+                {
+                    firstStarted.TrySetResult();
+                    await releaseWork.Task.WaitAsync(ci.ArgAt<CancellationToken>(3));
+                    var pr = new OctokitPullRequest();
+                    typeof(OctokitPullRequest).GetProperty(nameof(OctokitPullRequest.Labels))?.SetValue(pr, Array.Empty<Octokit.Label>());
+                    return (OctokitPullRequest?)pr;
+                });
+
+            var config = new ConfigurationManager { ["GitHubApp:TeamName"] = "captains" };
+            var mutex = new abaci_bot.Pipelines.LabelMutexEngine();
+            var lockMgr = new abaci_bot.Pipelines.PullRequestLockManager();
+            var pipeline = new abaci_bot.Pipelines.PullRequestPipeline(
+                new abaci_bot.Pipelines.IPullRequestModule[] { new WorkflowStateModule() }, mutex, github);
+            using var dispatcher = new WebhookDispatcher(capacity: 4, maxConcurrency: 2, maxAttempts: 1, inboxStore: inboxStore);
+            await dispatcher.StartAsync(CancellationToken.None);
+
+            var allReplayed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var remainingCompleted = 4;
+            var trackingStore = new SignalWhenAllCompletedInboxStore(inboxStore, () =>
+            {
+                if (Interlocked.Decrement(ref remainingCompleted) == 0)
+                {
+                    allReplayed.TrySetResult();
+                }
+            });
+
+            var processor = new TestGitHubWebhookProcessor(
+                github, config, pipeline, lockMgr, mutex, dispatcher: dispatcher, inboxStore: trackingStore, timeProvider: fakeTime);
+            using var replayService = new WebhookInboxReplayService(
+                trackingStore,
+                processor,
+                options: Microsoft.Extensions.Options.Options.Create(new abaci_bot.Options.WebhookDispatcherOptions
+                {
+                    Capacity = 4,
+                    MaxConcurrency = 2,
+                    MaxReplayAgeHours = 72
+                }),
+                dispatcher: dispatcher,
+                timeProvider: fakeTime,
+                delayAsync: (_, ct) => Task.Delay(10, ct));
+
+            await replayService.StartAsync(CancellationToken.None);
+            await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Stale entry quarantined immediately; at most startupBudget (= 2) slots claimed so 2 live headroom slots stay free!
+            Assert.False(inboxStore.ContainsPending("del-stale"));
+            Assert.Equal(1, inboxStore.GetStats().QuarantinedCount);
+            Assert.True(dispatcher.GetHealthSnapshot().ReservedSlots <= 2);
+
+            // Live headroom allows accepting a concurrent live delivery even while startup backlog waits!
+            var liveAccepted = dispatcher.TryEnqueue("del-live-headroom", "pull_request.opened", _ => ValueTask.CompletedTask);
+            Assert.True(liveAccepted);
+
+            releaseWork.TrySetResult();
+            await allReplayed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await replayService.StopAsync(CancellationToken.None);
+            await dispatcher.StopAsync(CancellationToken.None);
+            Assert.Equal(0, inboxStore.GetStats().PendingCount);
+        }
+        finally
+        {
+            if (Directory.Exists(inboxDir))
+            {
+                Directory.Delete(inboxDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ProcessWebhookAsync_WhenPersistedButContended_DrainsInProcessViaDeferredReplaySinkWithoutRestart()
+    {
+        var inboxDir = Path.Combine(Path.GetTempPath(), $"abaci_r86_inproc_drain_{Guid.NewGuid():N}");
+        try
+        {
+            var inboxStore = new FileWebhookInboxStore(inboxDir, maxCapacity: 8, maxInboxBytes: 1024 * 1024);
+            var deferredChannel = new WebhookDeferredReplayChannel();
+            var blockEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseBlocker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            using var dispatcher = new WebhookDispatcher(capacity: 2, maxConcurrency: 1, maxAttempts: 1, inboxStore: inboxStore);
+            await dispatcher.StartAsync(CancellationToken.None);
+
+            // Saturate all 2 dispatcher slots so live TryEnqueue returns false during transient contention.
+            Assert.True(dispatcher.TryEnqueue("blocker-1", "pull_request.opened", async ct =>
+            {
+                blockEntered.TrySetResult();
+                await releaseBlocker.Task.WaitAsync(ct);
+            }));
+            Assert.True(dispatcher.TryEnqueue("blocker-2", "pull_request.opened", _ => ValueTask.CompletedTask));
+            await blockEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var drainedTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var trackingStore = new SignalOnCompleteInboxStore(inboxStore, "del-contended-live", drainedTcs);
+
+            var github = new FakeGitHubService();
+            var config = new ConfigurationManager { ["GitHubApp:TeamName"] = "captains" };
+            var mutex = new abaci_bot.Pipelines.LabelMutexEngine();
+            var lockMgr = new abaci_bot.Pipelines.PullRequestLockManager();
+            var pipeline = new abaci_bot.Pipelines.PullRequestPipeline(
+                new abaci_bot.Pipelines.IPullRequestModule[] { new WorkflowStateModule() }, mutex, github);
+            var processor = new TestGitHubWebhookProcessor(
+                github,
+                config,
+                pipeline,
+                lockMgr,
+                mutex,
+                dispatcher: dispatcher,
+                inboxStore: trackingStore,
+                deferredReplaySink: deferredChannel);
+
+            using var replayService = new WebhookInboxReplayService(
+                trackingStore,
+                processor,
+                options: Microsoft.Extensions.Options.Options.Create(new abaci_bot.Options.WebhookDispatcherOptions
+                {
+                    Capacity = 4,
+                    MaxConcurrency = 1
+                }),
+                dispatcher: dispatcher,
+                delayAsync: (_, ct) => Task.Delay(10, ct),
+                deferredChannel: deferredChannel);
+            await replayService.StartAsync(CancellationToken.None);
+
+            var headers = new WebhookHeaders { Event = "pull_request", Delivery = "del-contended-live" };
+            var evt = processor.DeserializeWebhookEvent(headers, BuildValidPullRequestOpenedPayload(108L, "sha-contended"));
+
+            // Persisted on disk and returns 2xx cleanly while dispatcher is saturated.
+            await processor.ProcessWebhookAsync(headers, evt);
+            Assert.True(inboxStore.ContainsPending("del-contended-live"));
+
+            // Unblock dispatcher -> in-process deferred loop drains del-contended-live without host restart.
+            releaseBlocker.TrySetResult();
+            var completedId = await drainedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("del-contended-live", completedId);
+            Assert.False(inboxStore.ContainsPending("del-contended-live"));
+            Assert.Contains($"add:{GitHubLabels.WorkflowReadyForReview}", github.LabelOperations);
+
+            await replayService.StopAsync(CancellationToken.None);
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            if (Directory.Exists(inboxDir))
+            {
+                Directory.Delete(inboxDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ProcessWebhookAsync_AnonymousPersistedDeliveryInterruptedAtShutdown_RemainsPendingWithoutQuarantine()
+    {
+        var inboxDir = Path.Combine(Path.GetTempPath(), $"abaci_r86_anon_shutdown_{Guid.NewGuid():N}");
+        try
+        {
+            var inboxStore = new FileWebhookInboxStore(inboxDir, maxCapacity: 8, maxInboxBytes: 1024 * 1024);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var github = Substitute.For<IGitHubService>();
+            github.GetPullRequestAsync("owner", "repo", 109, Arg.Any<CancellationToken>())
+                .Returns(async ci =>
+                {
+                    entered.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ci.ArgAt<CancellationToken>(3));
+                    return (OctokitPullRequest?)new OctokitPullRequest();
+                });
+
+            var config = new ConfigurationManager { ["GitHubApp:TeamName"] = "captains" };
+            var mutex = new abaci_bot.Pipelines.LabelMutexEngine();
+            var lockMgr = new abaci_bot.Pipelines.PullRequestLockManager();
+            var pipeline = new abaci_bot.Pipelines.PullRequestPipeline(
+                new abaci_bot.Pipelines.IPullRequestModule[] { new WorkflowStateModule() }, mutex, github);
+            using var dispatcher = new WebhookDispatcher(capacity: 4, maxConcurrency: 1, maxAttempts: 1, inboxStore: inboxStore);
+            await dispatcher.StartAsync(CancellationToken.None);
+
+            var processor = new TestGitHubWebhookProcessor(
+                github, config, pipeline, lockMgr, mutex, dispatcher: dispatcher, inboxStore: inboxStore);
+
+            // Omit X-GitHub-Delivery header to exercise anonymous "anon-..." key on forced shutdown.
+            var headers = new WebhookHeaders { Event = "pull_request", Delivery = null };
+            var evt = processor.DeserializeWebhookEvent(headers, BuildValidPullRequestOpenedPayload(109L, "sha-anon-shut"));
+            await processor.ProcessWebhookAsync(headers, evt);
+
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var immediateShutdown = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+            await dispatcher.StopAsync(immediateShutdown.Token);
+
+            var stats = inboxStore.GetStats();
+            Assert.Equal(1, stats.PendingCount);
+            Assert.Equal(0, stats.QuarantinedCount);
+        }
+        finally
+        {
+            if (Directory.Exists(inboxDir))
+            {
+                Directory.Delete(inboxDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task WebhookInboxReplayService_InfrastructureErrorLeavesPendingWhileCorruptPayloadQuarantines()
+    {
+        var inboxDir = Path.Combine(Path.GetTempPath(), $"abaci_r86_nonpoison_{Guid.NewGuid():N}");
+        try
+        {
+            var inboxStore = new FileWebhookInboxStore(inboxDir, maxCapacity: 8, maxInboxBytes: 1024 * 1024);
+            inboxStore.TryPersist(new PersistedWebhookDelivery(
+                "del-infra-err",
+                "pull_request",
+                "pull_request.opened",
+                new Dictionary<string, string>(),
+                BuildValidPullRequestOpenedPayload(110L, "sha-infra"),
+                DateTimeOffset.UtcNow));
+            inboxStore.TryPersist(new PersistedWebhookDelivery(
+                "del-corrupt-json",
+                "pull_request",
+                "pull_request.opened",
+                new Dictionary<string, string>(),
+                "{not-valid-json",
+                DateTimeOffset.UtcNow.AddSeconds(1)));
+
+            var throwingDispatcher = Substitute.For<IWebhookDispatcher>();
+            throwingDispatcher.TryEnqueue(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<Func<CancellationToken, ValueTask>>(),
+                Arg.Any<Action?>(),
+                Arg.Any<Action?>(),
+                Arg.Any<Action<int, DateTimeOffset?>?>(),
+                Arg.Any<Action?>(),
+                Arg.Any<int>(),
+                Arg.Any<TimeSpan?>()).Returns<bool>(_ => throw new IOException("Transient filesystem/socket issue"));
+
+            var github = new FakeGitHubService();
+            var config = new ConfigurationManager { ["GitHubApp:TeamName"] = "captains" };
+            var mutex = new abaci_bot.Pipelines.LabelMutexEngine();
+            var lockMgr = new abaci_bot.Pipelines.PullRequestLockManager();
+            var pipeline = new abaci_bot.Pipelines.PullRequestPipeline(
+                new abaci_bot.Pipelines.IPullRequestModule[] { new WorkflowStateModule() }, mutex, github);
+            var processor = new TestGitHubWebhookProcessor(
+                github, config, pipeline, lockMgr, mutex, dispatcher: throwingDispatcher, inboxStore: inboxStore);
+
+            using var replayService = new WebhookInboxReplayService(inboxStore, processor);
+            await replayService.StartAsync(CancellationToken.None);
+
+            // Corrupt payload is quarantined; valid delivery hitting IOException stays pending.
+            Assert.True(inboxStore.ContainsPending("del-infra-err"));
+            Assert.False(inboxStore.ContainsPending("del-corrupt-json"));
+            Assert.Equal(1, inboxStore.GetStats().PendingCount);
+            Assert.Equal(1, inboxStore.GetStats().QuarantinedCount);
+
+            await replayService.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            if (Directory.Exists(inboxDir))
+            {
+                Directory.Delete(inboxDir, recursive: true);
+            }
+        }
+    }
+
+    private sealed class SignalOnCompleteInboxStore(IWebhookInboxStore inner, string targetDeliveryId, TaskCompletionSource<string> tcs)
+        : IWebhookInboxStore
+    {
+        public WebhookInboxPersistResult TryPersist(PersistedWebhookDelivery delivery) => inner.TryPersist(delivery);
+        public bool ContainsPending(string deliveryId) => inner.ContainsPending(deliveryId);
+        public void UpdateRetryState(string deliveryId, int nextAttempt, DateTimeOffset? nextEligibleAtUtc) =>
+            inner.UpdateRetryState(deliveryId, nextAttempt, nextEligibleAtUtc);
+        public void MarkCompleted(string deliveryId)
+        {
+            inner.MarkCompleted(deliveryId);
+            if (string.Equals(deliveryId, targetDeliveryId, StringComparison.Ordinal))
+            {
+                tcs.TrySetResult(deliveryId);
+            }
+        }
+        public void Quarantine(string deliveryId, string reason) => inner.Quarantine(deliveryId, reason);
+        public IReadOnlyList<PersistedWebhookDelivery> LoadPendingOrdered() => inner.LoadPendingOrdered();
+        public WebhookInboxStats GetStats() => inner.GetStats();
+    }
+
+    private sealed class SignalWhenAllCompletedInboxStore(IWebhookInboxStore inner, Action onCompleted) : IWebhookInboxStore
+    {
+        public WebhookInboxPersistResult TryPersist(PersistedWebhookDelivery delivery) => inner.TryPersist(delivery);
+        public bool ContainsPending(string deliveryId) => inner.ContainsPending(deliveryId);
+        public void UpdateRetryState(string deliveryId, int nextAttempt, DateTimeOffset? nextEligibleAtUtc) =>
+            inner.UpdateRetryState(deliveryId, nextAttempt, nextEligibleAtUtc);
+        public void MarkCompleted(string deliveryId)
+        {
+            inner.MarkCompleted(deliveryId);
+            onCompleted();
+        }
+        public void Quarantine(string deliveryId, string reason) => inner.Quarantine(deliveryId, reason);
+        public IReadOnlyList<PersistedWebhookDelivery> LoadPendingOrdered() => inner.LoadPendingOrdered();
+        public WebhookInboxStats GetStats() => inner.GetStats();
     }
 
     private sealed class TestFakeTimeProvider : TimeProvider

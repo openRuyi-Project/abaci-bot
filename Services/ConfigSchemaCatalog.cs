@@ -110,6 +110,12 @@ internal static class ConfigSchemaCatalog
             "WIP title to draft reminder guidance",
             "Options/WipDraftOptions.cs",
             "Options/DocumentationLink.cs"),
+        new(
+            typeof(WebhookDispatcherOptions),
+            "WebhookDispatcher",
+            "Webhook dispatcher and durable inbox",
+            "Options/WebhookDispatcherOptions.cs",
+            "Options/WebhookDispatcherOptionsValidator.cs"),
     ];
 
     /// <summary>

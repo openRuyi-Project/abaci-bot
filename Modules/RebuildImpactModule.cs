@@ -188,7 +188,6 @@ public partial class RebuildImpactModule : IPullRequestModule
 
                 var hasExistingGateComment =
                     outcome.State == RebuildVerificationState.ManualVerificationRequired &&
-                    context.ExistingLabels.Contains(GitHubLabels.WorkflowBlocked) &&
                     await HasExistingRebuildGateCommentAsync(context, cancellationToken);
                 if (hasExistingGateComment)
                 {

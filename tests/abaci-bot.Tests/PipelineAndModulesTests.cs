@@ -1,5 +1,7 @@
+using System.Runtime.CompilerServices;
 using abaci_bot.Contexts;
 using abaci_bot.Modules;
+using abaci_bot.Options;
 using abaci_bot.Pipelines;
 using abaci_bot.Services;
 using Microsoft.Extensions.Configuration;
@@ -4113,6 +4115,259 @@ public class PipelineAndModulesTests
             Assert.Contains(GitHubLabels.WorkflowReadyForReview, ctx.LabelsToAdd);
             Assert.DoesNotContain(GitHubLabels.WorkflowInDev, ctx.LabelsToAdd);
         }
+    }
+
+    [Fact]
+    public async Task PullRequestPipeline_ConsolidatedCommentIdempotencyMarker_PreventsDuplicateOnReplay()
+    {
+        var gitHub = Substitute.For<IGitHubService>();
+
+        var createdBodies = new List<string>();
+        gitHub.CreateCommentAsync("owner", "repo", 501, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                createdBodies.Add(ci.ArgAt<string>(3));
+                return Task.CompletedTask;
+            });
+
+        gitHub.GetIssueCommentsAsync("owner", "repo", 501, Arg.Any<CancellationToken>())
+            .Returns(_ => createdBodies.Select((b, idx) =>
+            {
+                var c = (IssueComment)RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+                typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(c, 100L + idx);
+                typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(c, b);
+                var u = (User)RuntimeHelpers.GetUninitializedObject(typeof(User));
+                typeof(User).GetProperty(nameof(User.Login))?.SetValue(u, "abaci-bot[bot]");
+                typeof(User).GetProperty(nameof(User.Type))?.SetValue(u, AccountType.Bot);
+                typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(c, u);
+                return c;
+            }).ToList());
+
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(50);
+        module.ModuleName.Returns("DummyCommentModule");
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                ci.ArgAt<PullRequestContext>(0).AddPendingComment("### Test Section\n- Finding X");
+                return Task.CompletedTask;
+            });
+
+        var pipeline = new PullRequestPipeline(new[] { module }, new LabelMutexEngine(), gitHub);
+
+        var ctx1 = CreateMockContext(gitHub, prNumber: 501, headSha: "sha-idempotent-1", mockRefresh: true);
+        await pipeline.ExecuteAsync(ctx1, CancellationToken.None);
+        Assert.Single(createdBodies);
+        var expectedMarker = PullRequestPipeline.BuildConsolidatedCommentMarker(
+            "sha-idempotent-1",
+            string.Empty,
+            PullRequestEventType.PullRequest,
+            new[] { new abaci_bot.Contexts.PendingCommentSection("### Test Section\n- Finding X", false) });
+        Assert.Contains(expectedMarker, createdBodies[0], StringComparison.Ordinal);
+
+        // Durable inbox replay for exact same head SHA skips CreateCommentAsync completely.
+        var ctx2 = CreateMockContext(gitHub, prNumber: 501, headSha: "sha-idempotent-1", mockRefresh: true);
+        await pipeline.ExecuteAsync(ctx2, CancellationToken.None);
+        Assert.Single(createdBodies);
+        await gitHub.DidNotReceive().UpdateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task PullRequestPipeline_WhenCommentHttpTimeoutOccurs_SavesCarryoverAndSkipsIssueCommentReplay()
+    {
+        var gitHub = Substitute.For<IGitHubService>();
+        gitHub.GetIssueCommentsAsync("owner", "repo", 502, Arg.Any<CancellationToken>()).Returns(Array.Empty<IssueComment>());
+
+        var attempts = 0;
+        var createdBodies = new List<string>();
+        gitHub.CreateCommentAsync("owner", "repo", 502, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                if (Interlocked.Increment(ref attempts) <= 2)
+                {
+                    // Simulate HttpClient timeout (TaskCanceledException while outer token is NOT cancelled).
+                    throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout.");
+                }
+
+                createdBodies.Add(ci.ArgAt<string>(3));
+                return Task.CompletedTask;
+            });
+
+        var postOnFirstOnly = true;
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(50);
+        module.ModuleName.Returns("DummyCommentModule");
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                if (postOnFirstOnly)
+                {
+                    ci.ArgAt<PullRequestContext>(0).AddPendingComment("### Timeout Carryover\n- Important Notice");
+                }
+                return Task.CompletedTask;
+            });
+
+        var pipeline = new PullRequestPipeline(
+            new[] { module },
+            new LabelMutexEngine(),
+            gitHub,
+            commentRetryDelayAsync: (_, _) => Task.CompletedTask);
+
+        // 1. Initial run times out on CreateCommentAsync -> must surface transient exception & save carryover.
+        var ctx1 = CreateMockContext(gitHub, prNumber: 502, headSha: "sha-timeout-1", mockRefresh: true);
+        var transientEx = await Assert.ThrowsAnyAsync<Exception>(() => pipeline.ExecuteAsync(ctx1, CancellationToken.None));
+        Assert.IsType<TaskCanceledException>(transientEx.InnerException);
+
+        postOnFirstOnly = false;
+
+        // 2. Unrelated IssueComment event on same SHA must NOT replay PR carryover prematurely.
+        var commentCtx = CreateMockContext(gitHub, prNumber: 502, headSha: "sha-timeout-1", eventType: PullRequestEventType.IssueComment, mockRefresh: true);
+        await pipeline.ExecuteAsync(commentCtx, CancellationToken.None);
+        Assert.Empty(createdBodies);
+
+        // 3. Retry PR event flushes saved carryover cleanly.
+        var ctx3 = CreateMockContext(gitHub, prNumber: 502, headSha: "sha-timeout-1", mockRefresh: true);
+        await pipeline.ExecuteAsync(ctx3, CancellationToken.None);
+        var flushed = Assert.Single(createdBodies);
+        Assert.Contains("Important Notice", flushed, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RebuildImpactModule_WhenWorkflowBlockedLabelMissingButGateMarkerPresent_SuppressesDuplicateComment()
+    {
+        var gitHub = Substitute.For<IGitHubService>();
+
+        var existingGateComment = (IssueComment)RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(existingGateComment, 777L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(
+            existingGateComment,
+            $"Hold guidance\n\n{GovernanceCommentFormatter.RebuildGateCommentMarker}");
+        var botUser = (User)RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(botUser, "abaci-bot[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botUser, AccountType.Bot);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(existingGateComment, botUser);
+        gitHub.GetIssueCommentsAsync("owner", "repo", 503, Arg.Any<CancellationToken>())
+            .Returns(new[] { existingGateComment });
+
+        var depService = Substitute.For<IRpmDependencyService>();
+        depService.IsMetadataLoaded.Returns(true);
+        depService.GetAffectedPackages("core")
+            .Returns(Enumerable.Range(1, 1200).Select(i => $"pkg-{i}").ToHashSet());
+        depService.MapAffectedCountToRebuildLabel(1200)
+            .Returns(GitHubLabels.Rebuild1001To2500);
+
+        var orchestrator = Substitute.For<IRebuildVerificationOrchestrator>();
+        orchestrator.RequestVerificationAsync(Arg.Any<RebuildVerificationRequest>(), Arg.Any<CancellationToken>())
+            .Returns(new RebuildVerificationResult(
+                RebuildVerificationState.ManualVerificationRequired,
+                AdvisoryComment: "### Rebuild Impact Hold\nPlease hold",
+                TrackingUrl: null));
+
+        var module = new RebuildImpactModule(
+            depService,
+            Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { Enabled = true, BlockThreshold = 1001 }),
+            verificationOrchestrator: orchestrator);
+
+        var file = (PullRequestFile)RuntimeHelpers.GetUninitializedObject(typeof(PullRequestFile));
+        typeof(PullRequestFile).GetProperty(nameof(PullRequestFile.FileName))?.SetValue(file, "SPECS/core/core.spec");
+        gitHub.GetPullRequestFilesAsync("owner", "repo", 503, Arg.Any<CancellationToken>())
+            .Returns(_ => Task.FromResult<IReadOnlyList<PullRequestFile>>(new[] { file }));
+
+        // Note: existingLabels intentionally omits Workflow: Blocked to verify marker-based suppression does not depend on the label.
+        var ctx = CreateMockContext(
+            gitHub,
+            prNumber: 503,
+            existingLabels: Array.Empty<string>(),
+            mockRefresh: false);
+
+        await module.ProcessAsync(ctx, CancellationToken.None);
+
+        Assert.Contains(GitHubLabels.WorkflowBlocked, ctx.LabelsToAdd);
+        Assert.Empty(ctx.PendingComments);
+    }
+
+    [Fact]
+    public async Task ConversationGuardService_LockCommandRetry_ReusesExistingAnnouncementCommentByMarker()
+    {
+        var gitHub = Substitute.For<IGitHubService>();
+        var perms = Substitute.For<IRepositoryPermissionService>();
+        perms.GetUserPermissionAsync("owner", "repo", "maintainer", Arg.Any<CancellationToken>())
+            .Returns(RepositoryAccessLevel.Maintain);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot[bot]");
+
+        gitHub.IsIssueLockedAsync("owner", "repo", 504, Arg.Any<CancellationToken>()).Returns(false);
+
+        var createdAnnouncements = new List<(long Id, string Body)>();
+        gitHub.CreateCommentAsync("owner", "repo", 504, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                createdAnnouncements.Add((888L + createdAnnouncements.Count, ci.ArgAt<string>(3)));
+                return Task.CompletedTask;
+            });
+
+        gitHub.GetIssueCommentsAsync("owner", "repo", 504, Arg.Any<CancellationToken>())
+            .Returns(_ => createdAnnouncements.Select(entry =>
+            {
+                var c = (IssueComment)RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+                typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(c, entry.Id);
+                typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(c, entry.Body);
+                var u = (User)RuntimeHelpers.GetUninitializedObject(typeof(User));
+                typeof(User).GetProperty(nameof(User.Login))?.SetValue(u, "abaci-bot[bot]");
+                typeof(User).GetProperty(nameof(User.Type))?.SetValue(u, AccountType.Bot);
+                typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(c, u);
+                return c;
+            }).ToList());
+
+        var lockCalls = 0;
+        gitHub.LockIssueAsync("owner", "repo", 504, LockReason.TooHeated, Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                if (Interlocked.Increment(ref lockCalls) == 1)
+                {
+                    throw new HttpRequestException("transient lock error");
+                }
+                return Task.CompletedTask;
+            });
+
+        var guard = new ConversationGuardService(
+            gitHub,
+            perms,
+            Microsoft.Extensions.Options.Options.Create(new ConversationGuardOptions
+            {
+                Enabled = true,
+                DryRun = false,
+                RepositoryAllowList = new List<string> { "owner/repo" }
+            }),
+            botIdentity: botIdentity);
+
+        var triggerComment = (Octokit.Webhooks.Models.IssueComment)RuntimeHelpers.GetUninitializedObject(typeof(Octokit.Webhooks.Models.IssueComment));
+        typeof(Octokit.Webhooks.Models.IssueComment).GetProperty(nameof(Octokit.Webhooks.Models.IssueComment.Id))?.SetValue(triggerComment, 99123L);
+        var commentEvent = (WebhookIssueCommentCreatedEvent)RuntimeHelpers.GetUninitializedObject(typeof(WebhookIssueCommentCreatedEvent));
+        typeof(WebhookIssueCommentCreatedEvent).GetProperty(nameof(WebhookIssueCommentCreatedEvent.Comment))?.SetValue(commentEvent, triggerComment);
+
+        var ctx1 = new PullRequestContext(
+            gitHub, "captains", null, PullRequestEventType.IssueComment, "owner", "repo", 504,
+            "sha", "main", false, false, "title", null, "maintainer", "author", "created",
+            Array.Empty<string>(), commentEvent: commentEvent);
+
+        await guard.HandleCommandAsync(ctx1, "@abaci-bot lock", "maintainer", CancellationToken.None);
+        var lockAnnouncementsAfterAttempt1 = createdAnnouncements.Count(c => c.Body.Contains("abaci-bot:guard-lock:", StringComparison.Ordinal));
+        var countAfterAttempt1 = createdAnnouncements.Count;
+        Assert.Equal(1, lockAnnouncementsAfterAttempt1);
+
+        // Retry of the exact same command delivery must reuse the existing lock announcement rather than creating a second one.
+        var ctx2 = new PullRequestContext(
+            gitHub, "captains", null, PullRequestEventType.IssueComment, "owner", "repo", 504,
+            "sha", "main", false, false, "title", null, "maintainer", "author", "created",
+            Array.Empty<string>(), commentEvent: commentEvent);
+        await guard.HandleCommandAsync(ctx2, "@abaci-bot lock", "maintainer", CancellationToken.None);
+
+        Assert.Equal(countAfterAttempt1, createdAnnouncements.Count);
+        Assert.Equal(1, createdAnnouncements.Count(c => c.Body.Contains("abaci-bot:guard-lock:", StringComparison.Ordinal)));
+        Assert.Equal(2, lockCalls);
     }
 
     #endregion

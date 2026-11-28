@@ -45,8 +45,13 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
     private readonly IBotIdentityProvider? _botIdentity;
     private readonly IWebhookDispatcher? _dispatcher;
     private readonly IOpenPullRequestInventoryGateway? _prInventoryGateway;
+    private readonly IWebhookInboxStore? _inboxStore;
+    private readonly RuntimeHealthState? _runtimeHealth;
+    private readonly IWebhookDeferredReplaySink? _deferredReplaySink;
     private readonly object _deliveryLock = new();
     private readonly Dictionary<string, DateTimeOffset> _seenDeliveries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly AsyncLocal<(WebhookHeaders Headers, string RawBody)?> _currentRawDelivery = new();
+    private readonly AsyncLocal<PersistedWebhookDelivery?> _currentReplayDelivery = new();
 
     public GitHubWebhookProcessor(
         IGitHubService github,
@@ -64,7 +69,10 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
         IBotIdentityProvider? botIdentity = null,
         IOptions<PackageUpdateOptions>? packageUpdateOptions = null,
         IWebhookDispatcher? dispatcher = null,
-        IOpenPullRequestInventoryGateway? prInventoryGateway = null)
+        IOpenPullRequestInventoryGateway? prInventoryGateway = null,
+        IWebhookInboxStore? inboxStore = null,
+        RuntimeHealthState? runtimeHealth = null,
+        IWebhookDeferredReplaySink? deferredReplaySink = null)
     {
         _github = github;
         _config = config;
@@ -88,6 +96,9 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
         _botIdentity = botIdentity ?? github as IBotIdentityProvider;
         _dispatcher = dispatcher;
         _prInventoryGateway = prInventoryGateway ?? github as IOpenPullRequestInventoryGateway;
+        _inboxStore = inboxStore;
+        _runtimeHealth = runtimeHealth;
+        _deferredReplaySink = deferredReplaySink;
     }
 
     /// <summary>
@@ -270,11 +281,13 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
 
     public override WebhookEvent DeserializeWebhookEvent(WebhookHeaders headers, string body)
     {
+        _currentRawDelivery.Value = (headers, body);
         try
         {
             return base.DeserializeWebhookEvent(headers, body);
         }
-        catch (JsonException ex) when (string.Equals(headers.Event, "workflow_run", StringComparison.OrdinalIgnoreCase))
+        catch (Exception ex) when (ex is JsonException or FormatException or InvalidOperationException
+            && string.Equals(headers.Event, "workflow_run", StringComparison.OrdinalIgnoreCase))
         {
             if (TryParseTolerantWorkflowRun(body, out var payload))
             {
@@ -290,21 +303,59 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
         }
     }
 
-    public override ValueTask ProcessWebhookAsync(
+    public override async ValueTask ProcessWebhookAsync(
         WebhookHeaders headers,
         WebhookEvent webhookEvent,
         CancellationToken cancellationToken = default)
     {
-        if (webhookEvent is TolerantWorkflowRunWebhookEvent tolerant)
+        try
         {
-            return ExecuteWithDeliveryDedupAsync(
-                headers,
-                $"workflow_run.{tolerant.Payload.Action}",
-                ct => ProcessWorkflowRunPayloadCoreAsync(headers, tolerant.Payload, ct),
-                cancellationToken);
-        }
+            if (webhookEvent is TolerantWorkflowRunWebhookEvent tolerant)
+            {
+                await ExecuteWithDeliveryDedupAsync(
+                    headers,
+                    $"workflow_run.{tolerant.Payload.Action}",
+                    ct => ProcessWorkflowRunPayloadCoreAsync(headers, tolerant.Payload, ct),
+                    cancellationToken).ConfigureAwait(false);
+                return;
+            }
 
-        return base.ProcessWebhookAsync(headers, webhookEvent, cancellationToken);
+            await base.ProcessWebhookAsync(headers, webhookEvent, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _currentRawDelivery.Value = null;
+        }
+    }
+
+    internal async ValueTask ReplayPersistedDeliveryAsync(
+        PersistedWebhookDelivery delivery,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(delivery);
+        var deliveryHeaders = delivery.Headers ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var headers = new WebhookHeaders
+        {
+            Event = delivery.EventName,
+            Delivery = delivery.DeliveryId,
+            UserAgent = deliveryHeaders.TryGetValue("User-Agent", out var userAgent) ? userAgent : null,
+            HookInstallationTargetType = deliveryHeaders.TryGetValue("X-GitHub-Hook-Installation-Target-Type", out var targetType) ? targetType : null,
+            HookInstallationTargetId = deliveryHeaders.TryGetValue("X-GitHub-Hook-Installation-Target-ID", out var targetId) ? targetId : null,
+            HookId = deliveryHeaders.TryGetValue("X-GitHub-Hook-ID", out var hookId) ? hookId : null,
+            Signature256 = deliveryHeaders.TryGetValue("X-Hub-Signature-256", out var signature256) ? signature256 : null
+        };
+
+        _currentReplayDelivery.Value = delivery;
+        try
+        {
+            var webhookEvent = DeserializeWebhookEvent(headers, delivery.RawBody);
+            await ProcessWebhookAsync(headers, webhookEvent, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _currentReplayDelivery.Value = null;
+            _currentRawDelivery.Value = null;
+        }
     }
 
     protected override ValueTask ProcessWorkflowRunWebhookAsync(
@@ -425,22 +476,35 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
         var deliveryId = headers?.Delivery;
         if (_dispatcher != null)
         {
+            var replayEntry = _currentReplayDelivery.Value;
+            var isReplay = replayEntry != null &&
+                           (string.IsNullOrWhiteSpace(deliveryId) ||
+                            string.Equals(replayEntry.DeliveryId, deliveryId, StringComparison.OrdinalIgnoreCase));
+
             if (!string.IsNullOrWhiteSpace(deliveryId) && !TryClaimDelivery(deliveryId))
             {
                 _logger?.LogInformation("Skipping duplicate GitHub webhook delivery {DeliveryId}", deliveryId);
                 return;
             }
 
-            try
+            var persistedNow = false;
+            PersistedWebhookDelivery? persistedEnvelope = null;
+            var effectiveDeliveryKey = !string.IsNullOrWhiteSpace(deliveryId)
+                ? deliveryId
+                : $"anon-{Guid.NewGuid():N}";
+
+            if (_inboxStore != null && !isReplay && _currentRawDelivery.Value is var (rawHeaders, rawBody))
             {
-                var accepted = _dispatcher.TryEnqueue(
-                    deliveryId ?? "<no-delivery-id>",
-                    eventSummary,
-                    action,
-                    onPermanentFailure: !string.IsNullOrWhiteSpace(deliveryId)
-                        ? () => ReleaseDelivery(deliveryId)
-                        : null);
-                if (!accepted)
+                var inboxKey = !string.IsNullOrWhiteSpace(deliveryId) ? deliveryId : effectiveDeliveryKey;
+                persistedEnvelope = BuildPersistedDelivery(inboxKey, rawHeaders, eventSummary, rawBody);
+                var persistOutcome = _inboxStore.TryPersist(persistedEnvelope);
+                if (persistOutcome == WebhookInboxPersistResult.Duplicate)
+                {
+                    _logger?.LogInformation("Skipping duplicate GitHub webhook delivery '{DeliveryId}' already present in durable inbox.", inboxKey);
+                    return;
+                }
+
+                if (persistOutcome == WebhookInboxPersistResult.CapacityExceeded)
                 {
                     if (!string.IsNullOrWhiteSpace(deliveryId))
                     {
@@ -448,20 +512,111 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
                     }
 
                     _logger?.LogWarning(
-                        "Webhook dispatcher queue is full; rejecting delivery '{DeliveryId}' ({EventSummary}) with HTTP 503.",
-                        deliveryId ?? "<no-delivery-id>", eventSummary);
+                        "Durable webhook inbox is saturated; rejecting delivery '{DeliveryId}' ({EventSummary}) with HTTP 503.",
+                        inboxKey, eventSummary);
                     throw new WebhookDispatcherOverloadedException(
-                        $"Webhook dispatcher queue is full for event '{eventSummary}'.");
+                        $"Durable webhook inbox is full for event '{eventSummary}'.");
+                }
+
+                persistedNow = true;
+                effectiveDeliveryKey = inboxKey;
+            }
+            else if (isReplay && replayEntry != null)
+            {
+                effectiveDeliveryKey = replayEntry.DeliveryId;
+            }
+
+            TimeSpan? initialDelay = null;
+            if (isReplay && replayEntry?.NextEligibleAtUtc is { } eligibleAt)
+            {
+                var remaining = eligibleAt - _timeProvider.GetUtcNow();
+                if (remaining > TimeSpan.Zero)
+                {
+                    initialDelay = remaining;
                 }
             }
+
+            var trackInbox = _inboxStore != null && (persistedNow || isReplay);
+            bool accepted;
+            try
+            {
+                accepted = trackInbox
+                    ? _dispatcher.TryEnqueue(
+                        effectiveDeliveryKey,
+                        eventSummary,
+                        action,
+                        onPermanentFailure: () =>
+                        {
+                            _inboxStore!.Quarantine(effectiveDeliveryKey, $"Webhook delivery '{effectiveDeliveryKey}' ({eventSummary}) failed permanently.");
+
+                            if (!string.IsNullOrWhiteSpace(deliveryId))
+                            {
+                                ReleaseDelivery(deliveryId);
+                            }
+                        },
+                        onCompleted: () => _inboxStore!.MarkCompleted(effectiveDeliveryKey),
+                        onRetryScheduled: (nextAttempt, nextEligibleAtUtc) => _inboxStore!.UpdateRetryState(effectiveDeliveryKey, nextAttempt, nextEligibleAtUtc),
+                        onShutdownInterrupted: () =>
+                        {
+                            if (!string.IsNullOrWhiteSpace(deliveryId))
+                            {
+                                ReleaseDelivery(deliveryId);
+                            }
+                        },
+                        initialAttempt: isReplay && replayEntry != null ? Math.Max(1, replayEntry.NextAttempt) : 1,
+                        initialDelay: initialDelay)
+                    : _dispatcher.TryEnqueue(
+                        effectiveDeliveryKey,
+                        eventSummary,
+                        action,
+                        onPermanentFailure: !string.IsNullOrWhiteSpace(deliveryId)
+                            ? () => ReleaseDelivery(deliveryId)
+                            : null);
+            }
             catch
+            {
+                if (persistedNow)
+                {
+                    _inboxStore?.MarkCompleted(effectiveDeliveryKey);
+                }
+
+                if (!string.IsNullOrWhiteSpace(deliveryId))
+                {
+                    ReleaseDelivery(deliveryId);
+                }
+
+                throw;
+            }
+
+            if (!accepted)
             {
                 if (!string.IsNullOrWhiteSpace(deliveryId))
                 {
                     ReleaseDelivery(deliveryId);
                 }
-                throw;
+
+                if (persistedNow)
+                {
+                    if (persistedEnvelope != null)
+                    {
+                        _deferredReplaySink?.EnqueueDeferred(persistedEnvelope);
+                    }
+
+                    // Entry is already safely persisted on disk; keep it in the durable inbox for in-process
+                    // deferred drain / startup replay and acknowledge HTTP 2xx instead of returning 503.
+                    _logger?.LogWarning(
+                        "Webhook dispatcher could not enqueue persisted delivery '{DeliveryId}' ({EventSummary}) due to shutdown or queue contention; queued for deferred in-process replay.",
+                        deliveryId ?? effectiveDeliveryKey, eventSummary);
+                    return;
+                }
+
+                _logger?.LogWarning(
+                    "Webhook dispatcher queue is full; rejecting delivery '{DeliveryId}' ({EventSummary}) with HTTP 503.",
+                    deliveryId ?? "<no-delivery-id>", eventSummary);
+                throw new WebhookDispatcherOverloadedException(
+                    $"Webhook dispatcher queue is full for event '{eventSummary}'.");
             }
+
             return;
         }
 
@@ -488,8 +643,52 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
         }
     }
 
+    private PersistedWebhookDelivery BuildPersistedDelivery(
+        string deliveryId,
+        WebhookHeaders headers,
+        string eventSummary,
+        string rawBody)
+    {
+        var headerMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(headers.UserAgent))
+        {
+            headerMap["User-Agent"] = headers.UserAgent;
+        }
+        if (!string.IsNullOrWhiteSpace(headers.HookInstallationTargetType))
+        {
+            headerMap["X-GitHub-Hook-Installation-Target-Type"] = headers.HookInstallationTargetType;
+        }
+        if (!string.IsNullOrWhiteSpace(headers.HookInstallationTargetId))
+        {
+            headerMap["X-GitHub-Hook-Installation-Target-ID"] = headers.HookInstallationTargetId;
+        }
+        if (!string.IsNullOrWhiteSpace(headers.HookId))
+        {
+            headerMap["X-GitHub-Hook-ID"] = headers.HookId;
+        }
+        if (!string.IsNullOrWhiteSpace(headers.Signature256))
+        {
+            headerMap["X-Hub-Signature-256"] = headers.Signature256;
+        }
+
+        return new PersistedWebhookDelivery(
+            DeliveryId: deliveryId,
+            EventName: headers.Event ?? "unknown",
+            EventSummary: eventSummary,
+            Headers: headerMap,
+            RawBody: rawBody,
+            ReceivedAtUtc: _timeProvider.GetUtcNow(),
+            NextAttempt: 1,
+            NextEligibleAtUtc: null);
+    }
+
     private bool TryClaimDelivery(string deliveryId)
     {
+        if (_inboxStore?.ContainsPending(deliveryId) == true && _currentReplayDelivery.Value == null)
+        {
+            return false;
+        }
+
         var now = _timeProvider.GetUtcNow();
         lock (_deliveryLock)
         {
@@ -818,6 +1017,11 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger?.LogWarning(ex, "Failed to perform ABI diff analysis for run {RunId} in {Owner}/{Repo}", runId, owner, repo);
+                _runtimeHealth?.RecordError(
+                    nameof(GitHubWebhookProcessor),
+                    ex,
+                    $"Failed to perform ABI diff analysis for run {runId} in {owner}/{repo}");
+                abiResult = AbiDiffResult.NotPerformed($"ABI compliance analysis failed: {ex.Message}");
             }
         }
 

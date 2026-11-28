@@ -158,7 +158,9 @@ internal static class TransientErrorPolicy
     {
         if (int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var seconds) && seconds > 0)
         {
-            return TimeSpan.FromSeconds(seconds);
+            return seconds > 86400 * 30
+                ? TimeSpan.FromDays(30)
+                : TimeSpan.FromSeconds(seconds);
         }
 
         if (DateTimeOffset.TryParse(raw.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var targetTime))
@@ -177,10 +179,19 @@ internal static class TransientErrorPolicy
     {
         if (long.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var epochSeconds))
         {
-            var delta = DateTimeOffset.FromUnixTimeSeconds(epochSeconds) - DateTimeOffset.UtcNow;
-            if (delta > TimeSpan.Zero)
+            // Guard against out-of-range Unix timestamps (for example 13-digit millisecond epochs)
+            // so FromUnixTimeSeconds never throws ArgumentOutOfRangeException inside a catch filter.
+            var minEpoch = DateTimeOffset.MinValue.ToUnixTimeSeconds();
+            var maxEpoch = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
+            if (epochSeconds is >= 0 and <= 9_999_999_999L &&
+                epochSeconds >= minEpoch &&
+                epochSeconds <= maxEpoch)
             {
-                return delta;
+                var delta = DateTimeOffset.FromUnixTimeSeconds(epochSeconds) - DateTimeOffset.UtcNow;
+                if (delta > TimeSpan.Zero)
+                {
+                    return delta;
+                }
             }
         }
 
