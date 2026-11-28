@@ -1,4 +1,5 @@
 using abaci_bot.Options;
+using Microsoft.AspNetCore.Http;
 
 namespace abaci_bot.Services;
 
@@ -8,6 +9,44 @@ namespace abaci_bot.Services;
 /// </summary>
 public static class HealthResponseBuilder
 {
+    public static bool IsDegraded(WebhookDispatcherHealthSnapshot? dispatcherHealth) =>
+        dispatcherHealth is { ConfiguredWorkers: > 0, AliveWorkers: 0 };
+
+    public static IResult BuildHttpResult(
+        bool verbose,
+        RuntimeHealthState runtimeHealth,
+        PackageUpdateOptions packageUpdate,
+        CveActiveWatchOptions cveActiveWatch,
+        MilestoneSyncOptions milestoneSync,
+        StaleLifecycleOptions staleLifecycle,
+        ConversationGuardOptions conversationGuard,
+        AbiComplianceOptions abiCompliance,
+        RebuildImpactOptions rebuildImpact,
+        SpdxComplianceOptions spdxCompliance,
+        CveSecurityOptions cveSecurity,
+        WipDraftOptions? wipDraft = null,
+        WebhookDispatcherHealthSnapshot? dispatcherHealth = null)
+    {
+        var payload = Build(
+            verbose,
+            runtimeHealth,
+            packageUpdate,
+            cveActiveWatch,
+            milestoneSync,
+            staleLifecycle,
+            conversationGuard,
+            abiCompliance,
+            rebuildImpact,
+            spdxCompliance,
+            cveSecurity,
+            wipDraft,
+            dispatcherHealth);
+
+        return IsDegraded(dispatcherHealth)
+            ? Results.Json(payload, statusCode: StatusCodes.Status503ServiceUnavailable)
+            : Results.Ok(payload);
+    }
+
     public static object Build(
         bool verbose,
         RuntimeHealthState runtimeHealth,
@@ -20,15 +59,19 @@ public static class HealthResponseBuilder
         RebuildImpactOptions rebuildImpact,
         SpdxComplianceOptions spdxCompliance,
         CveSecurityOptions cveSecurity,
-        WipDraftOptions? wipDraft = null)
+        WipDraftOptions? wipDraft = null,
+        WebhookDispatcherHealthSnapshot? dispatcherHealth = null)
     {
         var effectiveWipDraft = wipDraft ?? new WipDraftOptions();
         var now = runtimeHealth.GetUtcNow();
+        var status = IsDegraded(dispatcherHealth)
+            ? "degraded"
+            : "healthy";
         if (!verbose)
         {
             return new
             {
-                status = "healthy",
+                status,
                 timestamp = now.UtcDateTime,
                 version = BuildIdentity.Version,
                 commit = BuildIdentity.Commit,
@@ -41,7 +84,7 @@ public static class HealthResponseBuilder
         var (lastError, lastErrorAt) = runtimeHealth.GetLastError();
         return new
         {
-            status = "healthy",
+            status,
             timestamp = now.UtcDateTime,
             version = BuildIdentity.Version,
             commit = BuildIdentity.Commit,
@@ -69,6 +112,22 @@ public static class HealthResponseBuilder
                 vulnerability = new { enabled = cveSecurity.Enabled },
                 wipDraft = new { enabled = effectiveWipDraft.Enabled, dryRun = effectiveWipDraft.DryRun }
             },
+            dispatcher = dispatcherHealth == null
+                ? null
+                : new
+                {
+                    capacity = dispatcherHealth.Capacity,
+                    reservedSlots = dispatcherHealth.ReservedSlots,
+                    queuedCount = dispatcherHealth.QueuedCount,
+                    activeCount = dispatcherHealth.ActiveCount,
+                    delayedRetryCount = dispatcherHealth.DelayedRetryCount,
+                    configuredWorkers = dispatcherHealth.ConfiguredWorkers,
+                    aliveWorkers = dispatcherHealth.AliveWorkers,
+                    lastCompletedAtUtc = dispatcherHealth.LastCompletedAtUtc,
+                    inboxPendingCount = dispatcherHealth.InboxPendingCount,
+                    inboxPendingBytes = dispatcherHealth.InboxPendingBytes,
+                    inboxQuarantinedCount = dispatcherHealth.InboxQuarantinedCount
+                },
             runtime = new
             {
                 lastError,

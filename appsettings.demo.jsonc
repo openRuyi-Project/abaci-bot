@@ -1129,5 +1129,68 @@
     // Example: [{ "Title": "Pull Request Workflow", "TitleZh": "PR 工作流指南", "Url": "https://openruyi.org/docs/pr-workflow" }]
     // Default: []
     "DocumentationLinks": []
+  },
+
+  // =========================================================================
+  // WebhookDispatcher -- Webhook dispatcher and durable inbox
+  // Defaults source: Options/WebhookDispatcherOptions.cs
+  // Bounds checked by: Options/WebhookDispatcherOptionsValidator.cs
+  // =========================================================================
+  "WebhookDispatcher": {
+    // Maximum total number of queued, active, and delayed-retry webhook deliveries tracked simultaneously (including persisted inbox items).
+    // Unit: deliveries.
+    // Range: 1..10000.
+    // Empty/0/null: Startup validation rejects values below 1 or above 10000; default 256.
+    // Default: 256
+    "Capacity": 256,
+
+    // Maximum number of background webhook worker tasks executing deliveries concurrently.
+    // Unit: workers.
+    // Range: 1..64.
+    // Empty/0/null: Startup validation rejects values below 1 or above 64; default 4.
+    // Default: 4
+    "MaxConcurrency": 4,
+
+    // Maximum total delivery attempts (initial attempt plus retries) for transient errors and rate limits.
+    // Unit: attempts.
+    // Range: 1..10.
+    // Empty/0/null: Startup validation rejects values below 1 or above 10; default 3.
+    // Default: 3
+    "MaxAttempts": 3,
+
+    // Retry delays up to this threshold run inline inside the worker; longer delays move to delayed timer scheduling while retaining their reserved capacity slot.
+    // Unit: seconds.
+    // Range: 0..300.
+    // Empty/0/null: 0 moves every non-zero retry delay to delayed timer scheduling without holding the worker.
+    // Default: 15
+    "InlineRetryBlockThresholdSeconds": 15,
+
+    // Upper clamp applied to parsed rate-limit Reset / Retry-After delays before rescheduling.
+    // Unit: minutes.
+    // Range: 1..180.
+    // Empty/0/null: Startup validation rejects values below 1 or above 180; default 65.
+    // Default: 65
+    "MaxRateLimitDelayMinutes": 65,
+
+    // Maximum cumulative disk space permitted for pending durable webhook inbox files under BotState:StateDirectory/webhook-inbox.
+    // Unit: bytes.
+    // Range: 65536..1073741824.
+    // Empty/0/null: Startup validation rejects values below 65536 or above 1073741824 (1 GiB); default 67108864 (64 MiB).
+    // Default: 67108864
+    "MaxInboxBytes": 67108864,
+
+    // Host shutdown grace timeout allocated for draining active webhook workers cleanly before persisted unfinished deliveries are left on disk for startup replay.
+    // Unit: seconds.
+    // Range: 1..300.
+    // Empty/0/null: Startup validation rejects values below 1 or above 300; default 45.
+    // Default: 45
+    "ShutdownTimeoutSeconds": 45,
+
+    // Maximum age in hours for persisted durable webhook inbox entries to be replayed at startup before being quarantined as stale.
+    // Unit: hours.
+    // Range: 0..720.
+    // Empty/0/null: 0 disables replay age expiration.
+    // Default: 72
+    "MaxReplayAgeHours": 72
   }
 }

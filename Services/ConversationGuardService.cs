@@ -258,9 +258,25 @@ public partial class ConversationGuardService : IConversationGuardService
         string commentBody,
         string actionDescription,
         CancellationToken cancellationToken,
-        bool isZh = false)
+        bool isZh = false,
+        string? botLogin = null,
+        string? idempotencyMarker = null)
     {
         var renderedBody = DocumentationLinkFormatter.AppendFooter(commentBody, _options.DocumentationLinks, isZh);
+        if (!string.IsNullOrWhiteSpace(idempotencyMarker))
+        {
+            var existingCommentId = await TryFindExistingAnnouncementIdAsync(context, idempotencyMarker, botLogin, cancellationToken);
+            if (existingCommentId.HasValue)
+            {
+                _logger?.LogInformation(
+                    "Reusing existing {Action} announcement comment {CommentId} on {Owner}/{Repo}#{PrNumber} (marker matched on retry).",
+                    actionDescription, existingCommentId.Value, context.Owner, context.Repo, context.PrNumber);
+                return (true, existingCommentId.Value);
+            }
+
+            renderedBody = $"{renderedBody}\n\n{idempotencyMarker}";
+        }
+
         try
         {
             if (_commentGateway != null)
@@ -290,6 +306,66 @@ public partial class ConversationGuardService : IConversationGuardService
                 actionDescription, context.Owner, context.Repo, context.PrNumber);
             return (false, 0);
         }
+    }
+
+    internal async Task<long?> TryFindExistingAnnouncementIdAsync(
+        PullRequestContext context,
+        string marker,
+        string? botLogin,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var comments = await context.IssueComments.Value;
+            if (comments == null || comments.Count == 0)
+            {
+                return null;
+            }
+
+            for (int i = comments.Count - 1; i >= 0; i--)
+            {
+                var comment = comments[i];
+                if (comment.Body == null || !comment.Body.Contains(marker, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var login = comment.User?.Login;
+                var isBotAccount = comment.User?.Type == AccountType.Bot ||
+                                   (login != null && login.EndsWith("[bot]", StringComparison.OrdinalIgnoreCase));
+                if (!isBotAccount)
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(botLogin))
+                {
+                    return null;
+                }
+
+                var normalizedBotLogin = botLogin.Trim();
+                var expectedBotLogin = normalizedBotLogin.EndsWith("[bot]", StringComparison.OrdinalIgnoreCase)
+                    ? normalizedBotLogin
+                    : $"{normalizedBotLogin}[bot]";
+                if (string.Equals(login, normalizedBotLogin, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(login, expectedBotLogin, StringComparison.OrdinalIgnoreCase))
+                {
+                    return comment.Id;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "Could not inspect comments for ConversationGuard idempotency marker on {Owner}/{Repo}#{PrNumber}.",
+                context.Owner, context.Repo, context.PrNumber);
+        }
+
+        return null;
     }
 
     private async Task TryUpdateOrPostCompensationCommentAsync(
@@ -430,6 +506,10 @@ public partial class ConversationGuardService : IConversationGuardService
             context.Owner, context.Repo, context.PrNumber, senderLogin, isMaintainer);
 
         // Post notice before locking, because GitHub rejects App comments on locked issues with 403.
+        var triggerId = context.IssueCommentEvent?.Comment?.Id is { } commentId
+            ? $"comment-{commentId}"
+            : $"pr-{context.PrNumber}";
+        var lockMarker = $"<!-- abaci-bot:guard-lock:{triggerId} -->";
         var (posted, announcementCommentId) = await TryCreateTrackedAnnouncementAsync(
             context,
             isZh
@@ -437,7 +517,9 @@ public partial class ConversationGuardService : IConversationGuardService
                 : $"This conversation has been locked by @{senderLogin}.",
             "lock",
             cancellationToken,
-            isZh);
+            isZh,
+            botLogin,
+            lockMarker);
         if (!posted)
         {
             return;
@@ -761,6 +843,10 @@ public partial class ConversationGuardService : IConversationGuardService
         var pr = await context.PullRequest.Value;
 
         // Post exit comment before calling archivePullRequest, since post-archive comment API returns 403.
+        var triggerId = context.IssueCommentEvent?.Comment?.Id is { } archiveTriggerId
+            ? $"comment-{archiveTriggerId}"
+            : $"pr-{context.PrNumber}";
+        var archiveMarker = $"<!-- abaci-bot:guard-archive:{triggerId} -->";
         var (posted, announcementCommentId) = await TryCreateTrackedAnnouncementAsync(
             context,
             isZh
@@ -768,7 +854,9 @@ public partial class ConversationGuardService : IConversationGuardService
                 : $"This pull request has been archived by @{senderLogin}. Conversation is now permanently closed.",
             "archive",
             cancellationToken,
-            isZh);
+            isZh,
+            botLogin,
+            archiveMarker);
         if (!posted)
         {
             return;

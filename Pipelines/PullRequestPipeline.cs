@@ -1,4 +1,6 @@
 using System.Runtime.ExceptionServices;
+using System.Security.Cryptography;
+using System.Text;
 using abaci_bot.Contexts;
 using abaci_bot.Services;
 using Microsoft.Extensions.Logging;
@@ -369,22 +371,26 @@ public class PullRequestPipeline
         string prKey,
         string? headSha,
         IReadOnlyList<PendingCommentSection> pendingComments,
-        bool rebuildGateConfirmedOnRemote = false)
+        bool rebuildGateConfirmedOnRemote = false,
+        bool allowCarryoverReplay = true)
     {
         IReadOnlyList<PendingCommentSection>? carried = null;
-        var now = _timeProvider.GetUtcNow();
-        lock (_unflushedCommentsLock)
+        if (allowCarryoverReplay)
         {
-            if (_unflushedCommentsByPr.TryGetValue(prKey, out var entry))
+            var now = _timeProvider.GetUtcNow();
+            lock (_unflushedCommentsLock)
             {
-                if (entry.ExpiresAtUtc > now &&
-                    string.Equals(entry.HeadSha, headSha, StringComparison.OrdinalIgnoreCase))
+                if (_unflushedCommentsByPr.TryGetValue(prKey, out var entry))
                 {
-                    carried = entry.Comments;
-                }
-                else
-                {
-                    _unflushedCommentsByPr.Remove(prKey);
+                    if (entry.ExpiresAtUtc > now &&
+                        string.Equals(entry.HeadSha, headSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        carried = entry.Comments;
+                    }
+                    else
+                    {
+                        _unflushedCommentsByPr.Remove(prKey);
+                    }
                 }
             }
         }
@@ -513,11 +519,13 @@ public class PullRequestPipeline
         var rebuildGateConfirmedOnRemote = context.Items.TryGetValue(
             abaci_bot.Modules.RebuildImpactModule.RebuildGateCommentConfirmedOnRemoteItemKey,
             out var confirmedObj) && confirmedObj is true;
+        var allowCarryoverReplay = context.EventType is PullRequestEventType.PullRequest or PullRequestEventType.WorkflowRun;
         var effectiveComments = MergeWithCarriedOverComments(
             prKey,
             context.HeadSha,
             context.PendingComments,
-            rebuildGateConfirmedOnRemote);
+            rebuildGateConfirmedOnRemote,
+            allowCarryoverReplay);
         if (effectiveComments.Count == 0)
         {
             if (rebuildGateConfirmedOnRemote)
@@ -571,29 +579,102 @@ public class PullRequestPipeline
             }
         }
 
-        var consolidatedComment = sb.ToString().TrimEnd();
+        var rawConsolidatedBody = sb.ToString().TrimEnd();
+        var idempotencyMarker = BuildConsolidatedCommentMarker(context.HeadSha, rawConsolidatedBody, context.EventType, effectiveComments);
+        var consolidatedComment = $"{rawConsolidatedBody}\n\n{idempotencyMarker}";
 
         // Rebuild-gate comments rely on WebhookDispatcher retries + live marker self-healing (single pipeline attempt
         // prevents 3x3 amplification); non-gate comments allow one fast inline retry before surfacing to WebhookDispatcher.
         var maxAttempts = hasRebuildGateMarker ? 1 : 2;
+        var normalizedDesired = consolidatedComment.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await _gitHubService.CreateCommentAsync(
-                    context.Owner,
-                    context.Repo,
-                    context.PrNumber,
-                    consolidatedComment,
-                    cancellationToken);
+
+                // Check remote comments by deterministic marker before writing so retries and durable
+                // inbox replays remain idempotent without duplicate review comments.
+                var existingComment = await TryFindExistingConsolidatedCommentAsync(
+                    context,
+                    idempotencyMarker,
+                    botDisplayName,
+                    cancellationToken,
+                    forceRefresh: attempt > 1);
+
+                if (existingComment != null)
+                {
+                    var normalizedExisting = (existingComment.Body ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+                    if (string.Equals(normalizedExisting, normalizedDesired, StringComparison.Ordinal))
+                    {
+                        context.PendingComments.Clear();
+                        ClearCarriedOverComments(prKey);
+                        return;
+                    }
+
+                    if (normalizedExisting.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, StringComparison.Ordinal) &&
+                        !hasRebuildGateMarker)
+                    {
+                        var allSectionsPresent = effectiveComments.All(section =>
+                        {
+                            var normalizedSection = (section.Body ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+                            return normalizedSection.Length == 0 ||
+                                   normalizedExisting.Contains(normalizedSection, StringComparison.Ordinal);
+                        });
+
+                        if (allSectionsPresent)
+                        {
+                            context.PendingComments.Clear();
+                            ClearCarriedOverComments(prKey);
+                            return;
+                        }
+
+                        // Preserve existing rebuild-gate marker rather than overwriting it with a gate-free body.
+                        existingComment = null;
+                    }
+                }
+
+                if (existingComment != null)
+                {
+                    try
+                    {
+                        await _gitHubService.UpdateCommentAsync(
+                            context.Owner,
+                            context.Repo,
+                            existingComment.Id,
+                            consolidatedComment,
+                            cancellationToken);
+                    }
+                    catch (NotFoundException ex)
+                    {
+                        _logger?.LogWarning(
+                            ex,
+                            "Consolidated comment {CommentId} on PR {Owner}/{Repo}#{PrNumber} was deleted externally; creating replacement comment.",
+                            existingComment.Id, context.Owner, context.Repo, context.PrNumber);
+                        await _gitHubService.CreateCommentAsync(
+                            context.Owner,
+                            context.Repo,
+                            context.PrNumber,
+                            consolidatedComment,
+                            cancellationToken);
+                    }
+                }
+                else
+                {
+                    await _gitHubService.CreateCommentAsync(
+                        context.Owner,
+                        context.Repo,
+                        context.PrNumber,
+                        consolidatedComment,
+                        cancellationToken);
+                }
 
                 context.PendingComments.Clear();
                 ClearCarriedOverComments(prKey);
                 return;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
@@ -633,6 +714,101 @@ public class PullRequestPipeline
                 throw new CommentPostingTransientException(ex);
             }
         }
+    }
+
+    internal static string BuildConsolidatedCommentMarker(
+        string? headSha,
+        string rawBody,
+        PullRequestEventType eventType = PullRequestEventType.PullRequest,
+        IReadOnlyList<PendingCommentSection>? sections = null)
+    {
+        var eventKey = eventType switch
+        {
+            PullRequestEventType.PullRequest => "pr",
+            PullRequestEventType.WorkflowRun => "workflow_run",
+            PullRequestEventType.IssueComment => "issue_comment",
+            _ => eventType.ToString().ToLowerInvariant()
+        };
+
+        var sectionPayload = sections is { Count: > 0 }
+            ? string.Join("\n---\n", sections
+                .Select(static s => (s.Body ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Trim())
+                .Where(static s => s.Length > 0)
+                .OrderBy(static s => s, StringComparer.Ordinal))
+            : (rawBody ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(sectionPayload));
+        var sectionHash = Convert.ToHexString(hash.AsSpan(0, 6)).ToLowerInvariant();
+
+        if (!string.IsNullOrWhiteSpace(headSha))
+        {
+            return $"<!-- abaci-bot:review-notes:sha:{headSha.Trim()}:{eventKey}:{sectionHash} -->";
+        }
+
+        return $"<!-- abaci-bot:review-notes:hash:{sectionHash}:{eventKey} -->";
+    }
+
+    private async Task<IssueComment?> TryFindExistingConsolidatedCommentAsync(
+        PullRequestContext context,
+        string marker,
+        string? botDisplayName,
+        CancellationToken cancellationToken,
+        bool forceRefresh = false)
+    {
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var comments = forceRefresh
+                ? await _gitHubService.GetIssueCommentsAsync(context.Owner, context.Repo, context.PrNumber, cancellationToken)
+                : await context.IssueComments.Value;
+            if (comments == null || comments.Count == 0)
+            {
+                return null;
+            }
+
+            var normalizedBotDisplay = botDisplayName?.Trim();
+            var expectedBotLogin = !string.IsNullOrWhiteSpace(normalizedBotDisplay)
+                ? (normalizedBotDisplay.EndsWith("[bot]", StringComparison.OrdinalIgnoreCase)
+                    ? normalizedBotDisplay
+                    : $"{normalizedBotDisplay}[bot]")
+                : null;
+
+            for (int i = comments.Count - 1; i >= 0; i--)
+            {
+                var comment = comments[i];
+                if (comment.Body == null ||
+                    !comment.Body.Contains(marker, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var login = comment.User?.Login;
+                var isBotAccount = comment.User?.Type == AccountType.Bot ||
+                                   (login != null && login.EndsWith("[bot]", StringComparison.OrdinalIgnoreCase));
+                if (!isBotAccount)
+                {
+                    continue;
+                }
+
+                if (expectedBotLogin == null ||
+                    string.Equals(login, expectedBotLogin, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(login, normalizedBotDisplay, StringComparison.OrdinalIgnoreCase))
+                {
+                    return comment;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "Could not inspect existing PR comments for idempotent consolidated review marker on {Owner}/{Repo}#{PrNumber}.",
+                context.Owner, context.Repo, context.PrNumber);
+        }
+
+        return null;
     }
 
     private async Task FlushPendingNoticesAsync(

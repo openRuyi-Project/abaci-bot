@@ -1091,4 +1091,64 @@ public class ConversationGuardServiceTests
         await service.HandleCommandAsync(maintainerCtx, "@abaci-bot hide @spammer)", "maintainer-user");
         await _gitHub.Received(1).MinimizeCommentAsync("owner", "repo", 777L, "IC_777", "SPAM", Arg.Any<CancellationToken>());
     }
+
+    [Fact]
+    public async Task HandleCommandAsync_LockAndArchive_RejectsSpoofedHumanCommentWithIdempotencyMarker()
+    {
+        var lockMarker = "<!-- abaci-bot:guard-lock:pr-42 -->";
+        var spoofedHumanComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(spoofedHumanComment, 909L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(spoofedHumanComment, $"Spoofed announcement\n\n{lockMarker}");
+        var spoofedUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(spoofedUser, "abaci-bot");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(spoofedUser, AccountType.User);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(spoofedHumanComment, spoofedUser);
+
+        var foreignBotComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(foreignBotComment, 910L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(foreignBotComment, $"Foreign bot\n\n{lockMarker}");
+        var foreignUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(foreignUser, "other-bot[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(foreignUser, AccountType.Bot);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(foreignBotComment, foreignUser);
+
+        _gitHub.GetIssueCommentsAsync("owner", "repo", 42, Arg.Any<CancellationToken>())
+            .Returns(new[] { spoofedHumanComment, foreignBotComment });
+
+        var gateway = Substitute.For<IEphemeralCommentGateway>();
+        gateway.CreateCommentWithMetadataAsync("owner", "repo", 42, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new CreatedCommentRef(999L, "IC_999"));
+
+        var service = CreateService(commentGateway: gateway);
+        var context = CreateContext("maintainer-user", senderPermission: RepositoryAccessLevel.Maintain);
+
+        await service.HandleCommandAsync(context, "@abaci-bot lock", "maintainer-user");
+
+        // Spoofed comments must NOT suppress posting genuine bot announcement
+        await gateway.Received(1).CreateCommentWithMetadataAsync(
+            "owner", "repo", 42, Arg.Is<string>(s => s.Contains(lockMarker)), Arg.Any<CancellationToken>());
+        await _gitHub.Received(1).LockIssueAsync("owner", "repo", 42, LockReason.TooHeated, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task TryFindExistingAnnouncementIdAsync_WhenBotLoginBlank_FailsClosedAndReturnsNull()
+    {
+        var lockMarker = "<!-- abaci-bot:guard-lock:pr-42 -->";
+        var botComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(botComment, 911L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(botComment, $"Announcement\n\n{lockMarker}");
+        var botUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(botUser, "some-other-bot[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botUser, AccountType.Bot);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(botComment, botUser);
+
+        _gitHub.GetIssueCommentsAsync("owner", "repo", 42, Arg.Any<CancellationToken>())
+            .Returns(new[] { botComment });
+
+        var service = CreateService();
+        var context = CreateContext("maintainer-user", senderPermission: RepositoryAccessLevel.Maintain);
+
+        var matchedId = await service.TryFindExistingAnnouncementIdAsync(context, lockMarker, " ", CancellationToken.None);
+        Assert.Null(matchedId);
+    }
 }

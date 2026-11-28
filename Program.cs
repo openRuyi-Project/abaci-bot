@@ -140,6 +140,15 @@ builder.Services.AddOptions<ConversationGuardOptions>()
 builder.Services.AddSingleton<Microsoft.Extensions.Options.IValidateOptions<ConversationGuardOptions>, ConversationGuardOptionsValidator>();
 
 // Register pipeline infrastructure and mutual-exclusion engine
+builder.Services.AddOptions<WebhookDispatcherOptions>()
+    .Bind(config.GetSection("WebhookDispatcher"))
+    .ValidateOnStart();
+builder.Services.AddSingleton<Microsoft.Extensions.Options.IValidateOptions<WebhookDispatcherOptions>, WebhookDispatcherOptionsValidator>();
+builder.Services.AddOptions<HostOptions>()
+    .Configure<IOptions<WebhookDispatcherOptions>>((hostOpts, dispOpts) =>
+    {
+        hostOpts.ShutdownTimeout = TimeSpan.FromSeconds(dispOpts.Value.ShutdownTimeoutSeconds);
+    });
 builder.Services.AddSingleton<PullRequestLockManager>();
 builder.Services.AddSingleton<LabelMutexEngine>();
 
@@ -213,9 +222,24 @@ builder.Services.AddHostedService<CveActiveWatchService>();
 builder.Services.AddHostedService<MilestoneBackfillSweepService>();
 builder.Services.AddHostedService<LockSweepService>();
 
-// Register the pipeline orchestrator and bounded async webhook dispatcher
+// Register the pipeline orchestrator, durable webhook inbox, deferred replay channel, and bounded async webhook dispatcher
 builder.Services.AddSingleton<PullRequestPipeline>();
-builder.Services.AddSingleton<WebhookDispatcher>();
+builder.Services.AddSingleton<IWebhookInboxStore, FileWebhookInboxStore>();
+builder.Services.AddSingleton<WebhookDeferredReplayChannel>();
+builder.Services.AddSingleton<IWebhookDeferredReplaySink>(sp => sp.GetRequiredService<WebhookDeferredReplayChannel>());
+builder.Services.AddSingleton(sp =>
+{
+    var opts = sp.GetRequiredService<IOptions<WebhookDispatcherOptions>>().Value;
+    return new WebhookDispatcher(
+        logger: sp.GetService<ILogger<WebhookDispatcher>>(),
+        runtimeHealth: sp.GetService<RuntimeHealthState>(),
+        capacity: opts.Capacity,
+        maxConcurrency: opts.MaxConcurrency,
+        maxAttempts: opts.MaxAttempts,
+        inlineRetryBlockThreshold: TimeSpan.FromSeconds(opts.InlineRetryBlockThresholdSeconds),
+        maxRateLimitDelay: TimeSpan.FromMinutes(opts.MaxRateLimitDelayMinutes),
+        inboxStore: sp.GetRequiredService<IWebhookInboxStore>());
+});
 builder.Services.AddSingleton<IWebhookDispatcher>(sp => sp.GetRequiredService<WebhookDispatcher>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<WebhookDispatcher>());
 builder.Services.Configure<GitHubWebhookOptions>(options =>
@@ -223,7 +247,9 @@ builder.Services.Configure<GitHubWebhookOptions>(options =>
     options.ExceptionHandler = WebhookDispatcher.HandleWebhookExceptionAsync;
 });
 
-builder.Services.AddSingleton<WebhookEventProcessor, GitHubWebhookProcessor>();
+builder.Services.AddSingleton<GitHubWebhookProcessor>();
+builder.Services.AddSingleton<WebhookEventProcessor>(sp => sp.GetRequiredService<GitHubWebhookProcessor>());
+builder.Services.AddHostedService<WebhookInboxReplayService>();
 
 var app = builder.Build();
 
@@ -244,6 +270,7 @@ app.MapGitHubWebhooks("/api/webhook", config["GitHubApp:WebhookSecret"]!);
 app.MapGet("/health", (
     HttpContext httpContext,
     RuntimeHealthState healthState,
+    WebhookDispatcher dispatcher,
     IOptions<PackageUpdateOptions> packageUpdate,
     IOptions<CveActiveWatchOptions> cveActiveWatch,
     IOptions<MilestoneSyncOptions> milestoneSync,
@@ -260,7 +287,7 @@ app.MapGet("/health", (
                     !string.Equals(verboseParam, "false", StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(verboseParam, "0", StringComparison.Ordinal);
 
-    return Results.Ok(HealthResponseBuilder.Build(
+    return HealthResponseBuilder.BuildHttpResult(
         isVerbose,
         healthState,
         packageUpdate.Value,
@@ -272,7 +299,8 @@ app.MapGet("/health", (
         rebuildImpact.Value,
         spdxCompliance.Value,
         cveSecurity.Value,
-        wipDraft.Value));
+        wipDraft.Value,
+        dispatcher.GetHealthSnapshot());
 });
 
 app.Run();

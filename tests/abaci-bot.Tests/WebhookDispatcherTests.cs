@@ -326,7 +326,7 @@ public class WebhookDispatcherTests
     {
         using var dispatcher = new WebhookDispatcher(
             NullLogger<WebhookDispatcher>.Instance,
-            capacity: 1,
+            capacity: 2,
             maxConcurrency: 1,
             maxAttempts: 1);
 
@@ -335,7 +335,7 @@ public class WebhookDispatcherTests
 
         await dispatcher.StartAsync(CancellationToken.None);
 
-        // Item 1 occupies the single worker
+        // Item 1 occupies the single worker (slot 1 of 2)
         Assert.True(dispatcher.TryEnqueue("del-1", "pull_request:opened", async _ =>
         {
             workerEntered.TrySetResult();
@@ -343,7 +343,7 @@ public class WebhookDispatcherTests
         }));
         await workerEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        // Item 2 fills the single-slot bounded buffer
+        // Item 2 fills the remaining unified capacity slot (slot 2 of 2)
         Assert.True(dispatcher.TryEnqueue("del-2", "pull_request:opened", _ => ValueTask.CompletedTask));
 
         // Item 3 must fail fast immediately without blocking
@@ -786,5 +786,389 @@ public class WebhookDispatcherTests
             await app.StopAsync();
             await app.DisposeAsync();
         }
+    }
+
+    [Fact]
+    public async Task TryEnqueue_DelayedRetryCountsAgainstUnifiedCapacity_AndReEnqueuesWithoutSilentDrop()
+    {
+        var delayGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delayedTimerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var item1Completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var item2Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseItem2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var item1Attempts = 0;
+
+        using var dispatcher = new WebhookDispatcher(
+            NullLogger<WebhookDispatcher>.Instance,
+            capacity: 2,
+            maxConcurrency: 1,
+            maxAttempts: 3,
+            retryDelaySelector: _ => TimeSpan.Zero,
+            delayAsync: async (_, ct) =>
+            {
+                delayedTimerStarted.TrySetResult();
+                await delayGate.Task.WaitAsync(ct);
+            },
+            inlineRetryBlockThreshold: TimeSpan.FromSeconds(15),
+            maxRateLimitDelay: TimeSpan.FromMinutes(65));
+
+        await dispatcher.StartAsync(CancellationToken.None);
+
+        // Item 1 hits secondary rate limit on attempt 1 -> enters delayed retry while keeping slot 1 of 2 reserved.
+        Assert.True(dispatcher.TryEnqueue("del-delayed", "pull_request:opened", _ =>
+        {
+            if (Interlocked.Increment(ref item1Attempts) == 1)
+            {
+                throw (SecondaryRateLimitExceededException)RuntimeHelpers.GetUninitializedObject(
+                    typeof(SecondaryRateLimitExceededException));
+            }
+
+            item1Completed.TrySetResult();
+            return ValueTask.CompletedTask;
+        }));
+        await delayedTimerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Item 2 fills the remaining unified capacity slot (slot 2 of 2).
+        Assert.True(dispatcher.TryEnqueue("del-active", "pull_request:opened", async _ =>
+        {
+            item2Started.TrySetResult();
+            await releaseItem2.Task;
+        }));
+        await item2Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Item 3 must fail with false because delayed + active = 2 == capacity.
+        Assert.False(dispatcher.TryEnqueue("del-over-cap", "pull_request:opened", _ => ValueTask.CompletedTask));
+
+        // Release delayed timer BEFORE item 2 finishes: delayed item waits cleanly with WriteAsync without silent TryWrite drop.
+        delayGate.SetResult();
+        releaseItem2.SetResult();
+
+        await item1Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await dispatcher.StopAsync(CancellationToken.None);
+        Assert.Equal(2, item1Attempts);
+    }
+
+    [Fact]
+    public async Task RunWorkerAsync_WhenRateLimitResetIs13DigitMilliseconds_DoesNotCrashWorkerOrLeakSlot()
+    {
+        var runtimeHealth = new RuntimeHealthState();
+        var secondAttemptDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var followUpDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+
+        using var dispatcher = new WebhookDispatcher(
+            NullLogger<WebhookDispatcher>.Instance,
+            runtimeHealth: runtimeHealth,
+            capacity: 2,
+            maxConcurrency: 1,
+            maxAttempts: 2,
+            delayAsync: (_, _) => Task.CompletedTask,
+            inlineRetryBlockThreshold: TimeSpan.FromSeconds(300));
+
+        await dispatcher.StartAsync(CancellationToken.None);
+
+        // Simulate GitHub returning an out-of-range 13-digit millisecond epoch in X-RateLimit-Reset.
+        var headers = new Dictionary<string, string>
+        {
+            ["X-RateLimit-Remaining"] = "0",
+            ["X-RateLimit-Reset"] = "1732800000000000000"
+        };
+        var mockResponse = Substitute.For<IResponse>();
+        mockResponse.Headers.Returns(headers);
+        mockResponse.StatusCode.Returns(HttpStatusCode.Forbidden);
+
+        Assert.True(dispatcher.TryEnqueue("del-ms-reset", "pull_request:opened", _ =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                throw new ApiException(mockResponse);
+            }
+
+            secondAttemptDone.TrySetResult();
+            return ValueTask.CompletedTask;
+        }));
+
+        await secondAttemptDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Worker remains alive and slot was released cleanly so subsequent work succeeds.
+        Assert.True(dispatcher.TryEnqueue("del-after-reset", "pull_request:opened", _ =>
+        {
+            followUpDone.TrySetResult();
+            return ValueTask.CompletedTask;
+        }));
+        await followUpDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var snapshot = dispatcher.GetHealthSnapshot();
+        Assert.Equal(1, snapshot.AliveWorkers);
+        Assert.Null(runtimeHealth.GetLastError().LastError);
+        await dispatcher.StopAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public void HealthResponseBuilder_IncludesDispatcherSnapshotAndReportsDegradedWhenNoWorkersAlive()
+    {
+        var health = new RuntimeHealthState();
+        var degradedSnapshot = new WebhookDispatcherHealthSnapshot(
+            Capacity: 256,
+            ReservedSlots: 4,
+            QueuedCount: 3,
+            ActiveCount: 0,
+            DelayedRetryCount: 1,
+            ConfiguredWorkers: 4,
+            AliveWorkers: 0,
+            LastCompletedAtUtc: null,
+            InboxPendingCount: 4,
+            InboxPendingBytes: 1024,
+            InboxQuarantinedCount: 1);
+
+        var verboseJson = System.Text.Json.JsonSerializer.Serialize(HealthResponseBuilder.Build(
+            verbose: true,
+            health,
+            new abaci_bot.Options.PackageUpdateOptions(),
+            new abaci_bot.Options.CveActiveWatchOptions(),
+            new abaci_bot.Options.MilestoneSyncOptions(),
+            new abaci_bot.Options.StaleLifecycleOptions(),
+            new abaci_bot.Options.ConversationGuardOptions(),
+            new abaci_bot.Options.AbiComplianceOptions(),
+            new abaci_bot.Options.RebuildImpactOptions(),
+            new abaci_bot.Options.SpdxComplianceOptions(),
+            new abaci_bot.Options.CveSecurityOptions(),
+            new abaci_bot.Options.WipDraftOptions(),
+            degradedSnapshot));
+
+        Assert.Contains("\"status\":\"degraded\"", verboseJson, StringComparison.Ordinal);
+        Assert.Contains("\"aliveWorkers\":0", verboseJson, StringComparison.Ordinal);
+        Assert.Contains("\"inboxPendingCount\":4", verboseJson, StringComparison.Ordinal);
+        Assert.True(HealthResponseBuilder.IsDegraded(degradedSnapshot));
+        Assert.False(HealthResponseBuilder.IsDegraded(degradedSnapshot with { AliveWorkers = 1 }));
+    }
+
+    [Fact]
+    public async Task HealthResponseBuilder_BuildHttpResult_ReturnsHttp503WhenDegradedAnd200WhenHealthy()
+    {
+        var health = new RuntimeHealthState();
+        var degradedSnapshot = new WebhookDispatcherHealthSnapshot(
+            Capacity: 256, ReservedSlots: 1, QueuedCount: 1, ActiveCount: 0, DelayedRetryCount: 0,
+            ConfiguredWorkers: 4, AliveWorkers: 0, LastCompletedAtUtc: null,
+            InboxPendingCount: 1, InboxPendingBytes: 128, InboxQuarantinedCount: 0);
+
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+        services.AddLogging();
+        using var sp = services.BuildServiceProvider();
+
+        var httpDegraded = new Microsoft.AspNetCore.Http.DefaultHttpContext
+        {
+            RequestServices = sp,
+            Response = { Body = new MemoryStream() }
+        };
+        var result503 = HealthResponseBuilder.BuildHttpResult(
+            verbose: true,
+            health,
+            new abaci_bot.Options.PackageUpdateOptions(),
+            new abaci_bot.Options.CveActiveWatchOptions(),
+            new abaci_bot.Options.MilestoneSyncOptions(),
+            new abaci_bot.Options.StaleLifecycleOptions(),
+            new abaci_bot.Options.ConversationGuardOptions(),
+            new abaci_bot.Options.AbiComplianceOptions(),
+            new abaci_bot.Options.RebuildImpactOptions(),
+            new abaci_bot.Options.SpdxComplianceOptions(),
+            new abaci_bot.Options.CveSecurityOptions(),
+            new abaci_bot.Options.WipDraftOptions(),
+            degradedSnapshot);
+        await result503.ExecuteAsync(httpDegraded);
+        Assert.Equal(503, httpDegraded.Response.StatusCode);
+
+        httpDegraded.Response.Body.Position = 0;
+        var json503 = await new StreamReader(httpDegraded.Response.Body).ReadToEndAsync();
+        Assert.Contains("\"status\":\"degraded\"", json503, StringComparison.Ordinal);
+        Assert.Contains("\"configuredWorkers\":4", json503, StringComparison.Ordinal);
+
+        var httpHealthy = new Microsoft.AspNetCore.Http.DefaultHttpContext
+        {
+            RequestServices = sp,
+            Response = { Body = new MemoryStream() }
+        };
+        var result200 = HealthResponseBuilder.BuildHttpResult(
+            verbose: false,
+            health,
+            new abaci_bot.Options.PackageUpdateOptions(),
+            new abaci_bot.Options.CveActiveWatchOptions(),
+            new abaci_bot.Options.MilestoneSyncOptions(),
+            new abaci_bot.Options.StaleLifecycleOptions(),
+            new abaci_bot.Options.ConversationGuardOptions(),
+            new abaci_bot.Options.AbiComplianceOptions(),
+            new abaci_bot.Options.RebuildImpactOptions(),
+            new abaci_bot.Options.SpdxComplianceOptions(),
+            new abaci_bot.Options.CveSecurityOptions(),
+            new abaci_bot.Options.WipDraftOptions(),
+            degradedSnapshot with { AliveWorkers = 2 });
+        await result200.ExecuteAsync(httpHealthy);
+        Assert.Equal(200, httpHealthy.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task WebhookDispatcher_WhenDelayInfrastructureFails_PreservesInboxEntryWithoutQuarantining()
+    {
+        var inboxDir = Path.Combine(Path.GetTempPath(), $"abaci_r85_delay_infra_{Guid.NewGuid():N}");
+        try
+        {
+            var inboxStore = new FileWebhookInboxStore(inboxDir, maxCapacity: 8, maxInboxBytes: 1024 * 1024);
+            inboxStore.TryPersist(new PersistedWebhookDelivery(
+                "del-delay-infra", "pull_request", "pull_request.opened", new Dictionary<string, string>(),
+                "{}", DateTimeOffset.UtcNow));
+
+            var shutdownInterrupted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var dispatcher = new WebhookDispatcher(
+                capacity: 4,
+                maxConcurrency: 1,
+                maxAttempts: 2,
+                inlineRetryBlockThreshold: TimeSpan.Zero,
+                delayAsync: (_, _) => Task.FromException(new ObjectDisposedException("timer")),
+                inboxStore: inboxStore);
+            await dispatcher.StartAsync(CancellationToken.None);
+
+            var quarantined = false;
+            Assert.True(dispatcher.TryEnqueue(
+                "del-delay-infra",
+                "pull_request.opened",
+                _ => ValueTask.FromException(new HttpRequestException("transient 502")),
+                onPermanentFailure: () => { quarantined = true; inboxStore.Quarantine("del-delay-infra", "perm"); },
+                onCompleted: () => inboxStore.MarkCompleted("del-delay-infra"),
+                onRetryScheduled: (n, t) => inboxStore.UpdateRetryState("del-delay-infra", n, t),
+                onShutdownInterrupted: () => shutdownInterrupted.TrySetResult()));
+
+            await shutdownInterrupted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(quarantined);
+            Assert.True(inboxStore.ContainsPending("del-delay-infra"));
+            Assert.Equal(0, inboxStore.GetStats().QuarantinedCount);
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            if (Directory.Exists(inboxDir))
+            {
+                Directory.Delete(inboxDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void FileWebhookInboxStore_CleansTempFiles_TracksO1Stats_GuardsNullHeaders_AndEnforces16MiBQuarantineCap()
+    {
+        var inboxDir = Path.Combine(Path.GetTempPath(), $"abaci_r85_store_hard_{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(inboxDir);
+            var quarantineDir = Path.Combine(inboxDir, FileWebhookInboxStore.QuarantineFolderName);
+            Directory.CreateDirectory(quarantineDir);
+
+            // Seed leftover .tmp files before construction
+            File.WriteAllText(Path.Combine(inboxDir, "orphan.json.123.tmp"), "stale");
+            File.WriteAllText(Path.Combine(quarantineDir, "orphan.json.456.tmp"), "stale");
+
+            // Write an envelope with null Headers on disk to verify defensive deserialization
+            var nullHeaderJson = "{\"DeliveryId\":\"del-null-hdr\",\"EventName\":\"pull_request\",\"EventSummary\":\"pull_request.opened\",\"Headers\":null,\"RawBody\":\"{}\",\"ReceivedAtUtc\":\"2026-11-29T00:00:00Z\"}";
+            File.WriteAllText(Path.Combine(inboxDir, "CUSTOMNULL.json"), nullHeaderJson);
+
+            var store = new FileWebhookInboxStore(inboxDir, maxCapacity: 16, maxInboxBytes: 64 * 1024 * 1024);
+            Assert.Empty(Directory.EnumerateFiles(inboxDir, "*.tmp"));
+            Assert.Empty(Directory.EnumerateFiles(quarantineDir, "*.tmp"));
+
+            var initialStats = store.GetStats();
+            Assert.Equal(1, initialStats.PendingCount);
+            Assert.True(initialStats.PendingBytes > 0);
+
+            var loaded = store.LoadPendingOrdered();
+            var entry = Assert.Single(loaded);
+            Assert.NotNull(entry.Headers);
+
+            // Exceed 16 MiB quarantine cap with a single 17 MiB payload -> strictly pruned to <= 16 MiB (0 retained)
+            var largeBody = new string('x', 17 * 1024 * 1024);
+            Assert.Equal(WebhookInboxPersistResult.Persisted, store.TryPersist(new PersistedWebhookDelivery(
+                "del-oversized-quarantine", "pull_request", "pull_request.opened", new Dictionary<string, string>(),
+                largeBody, DateTimeOffset.UtcNow)));
+            store.Quarantine("del-oversized-quarantine", "oversized");
+            Assert.Equal(0, store.GetStats().QuarantinedCount);
+        }
+        finally
+        {
+            if (Directory.Exists(inboxDir))
+            {
+                Directory.Delete(inboxDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void WebhookDispatcherOptionsValidator_EnforcesMaxInboxBytesAndMaxReplayAgeBounds()
+    {
+        var validator = new abaci_bot.Options.WebhookDispatcherOptionsValidator();
+
+        Assert.True(validator.Validate(null, new abaci_bot.Options.WebhookDispatcherOptions()).Succeeded);
+
+        var oversized = validator.Validate(null, new abaci_bot.Options.WebhookDispatcherOptions { MaxInboxBytes = 1073741825L });
+        Assert.True(oversized.Failed);
+        Assert.Contains("MaxInboxBytes", oversized.FailureMessage, StringComparison.Ordinal);
+
+        var badAge = validator.Validate(null, new abaci_bot.Options.WebhookDispatcherOptions { MaxReplayAgeHours = 721 });
+        Assert.True(badAge.Failed);
+        Assert.Contains("MaxReplayAgeHours", badAge.FailureMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FileWebhookInboxStore_OptionsConstructor_SizesCapacityToIncludeLiveReplayHeadroom()
+    {
+        var inboxRoot = Path.Combine(Path.GetTempPath(), $"abaci_r86_cap_headroom_{Guid.NewGuid():N}");
+        try
+        {
+            var stateStore = Substitute.For<IBotStateStore>();
+            stateStore.StateDirectory.Returns(inboxRoot);
+            var store = new FileWebhookInboxStore(
+                stateStore,
+                Microsoft.Extensions.Options.Options.Create(new abaci_bot.Options.WebhookDispatcherOptions
+                {
+                    Capacity = 4,
+                    MaxConcurrency = 2,
+                    MaxInboxBytes = 1024 * 1024
+                }));
+
+            // Effective capacity is Capacity + MaxConcurrency = 6 so live deliveries retain disk headroom.
+            for (int i = 1; i <= 6; i++)
+            {
+                var result = store.TryPersist(new PersistedWebhookDelivery(
+                    $"del-cap-{i}", "pull_request", "pull_request.opened", new Dictionary<string, string>(),
+                    "{}", DateTimeOffset.UtcNow));
+                Assert.Equal(WebhookInboxPersistResult.Persisted, result);
+            }
+
+            var overflow = store.TryPersist(new PersistedWebhookDelivery(
+                "del-cap-7", "pull_request", "pull_request.opened", new Dictionary<string, string>(),
+                "{}", DateTimeOffset.UtcNow));
+            Assert.Equal(WebhookInboxPersistResult.CapacityExceeded, overflow);
+        }
+        finally
+        {
+            if (Directory.Exists(inboxRoot))
+            {
+                Directory.Delete(inboxRoot, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task StartAsync_MarksConfiguredWorkersAliveSynchronouslyBeforeWorkerBodyRuns()
+    {
+        using var dispatcher = new WebhookDispatcher(capacity: 8, maxConcurrency: 3);
+        Assert.Equal(0, dispatcher.GetHealthSnapshot().AliveWorkers);
+
+        await dispatcher.StartAsync(CancellationToken.None);
+
+        var immediatelyAlive = dispatcher.GetHealthSnapshot();
+        Assert.Equal(3, immediatelyAlive.ConfiguredWorkers);
+        Assert.Equal(3, immediatelyAlive.AliveWorkers);
+        Assert.False(HealthResponseBuilder.IsDegraded(immediatelyAlive));
+
+        await dispatcher.StopAsync(CancellationToken.None);
+        Assert.Equal(0, dispatcher.GetHealthSnapshot().AliveWorkers);
     }
 }
