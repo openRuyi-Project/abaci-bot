@@ -158,14 +158,14 @@ public class MilestoneBackfillSweepService : BackgroundService
                                 milestoneNumber.Value, owner, repo, pr.Number);
                         }
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
                     {
                         _logger.LogWarning(ex, "Failed to backfill milestone for PR {Owner}/{Repo}#{PrNumber}",
                             owner, repo, pr.Number);
                     }
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 _logger.LogError(ex, "Failed to execute milestone backfill sweep on repository {Owner}/{Repo}",
                     owner, repo);
