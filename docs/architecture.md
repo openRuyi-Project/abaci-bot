@@ -18,7 +18,7 @@ flowchart TD
     Lock --> Ctx["PullRequestContext Assembly<br>(Labels, Files, Commits, Sender)"]
     Ctx --> Pipe["PullRequestPipeline<br>(Priority Ordered Modules)"]
     Pipe --> Mutex["LabelMutexEngine<br>(Conflict Resolution & Stripping)"]
-    Mutex --> Sync["GitHub Reconciler<br>(Batched Label Add/Remove & Comments)"]
+    Mutex --> Sync["GitHub Reconciler<br>(Labels [-> Recovery on failure] -> Milestone -> Comments & Notices)"]
 ```
 
 ### Delivery Deduplication & Locking Strategy

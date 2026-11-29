@@ -187,6 +187,42 @@ public class MilestoneBackfillSweepServiceTests
         Assert.Null(ex);
     }
 
+    [Fact]
+    public async Task RunSweepAsync_WhenPrThrowsUncancelledTaskCanceledException_ContinuesToNextPr()
+    {
+        var options = Microsoft.Extensions.Options.Options.Create(new MilestoneSyncOptions
+        {
+            Enabled = true,
+            DryRun = false,
+            RepositoryAllowList = new List<string> { "owner/repo" }
+        });
+        var issue1 = CreateIssue(201);
+        var issue2 = CreateIssue(202);
+        _gitHub.SearchMergedPullRequestsWithoutMilestoneAsync("owner", "repo", Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>())
+            .Returns(new GitHubSearchPageResult<Issue>(new List<Issue> { issue1, issue2 }, 2, false));
+
+        var resolveCalls = 0;
+        _resolver.ResolveMilestoneAsync("owner", "repo", Arg.Any<DateTimeOffset>(), Arg.Any<bool>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                resolveCalls++;
+                if (resolveCalls == 1)
+                {
+                    throw new TaskCanceledException("Simulated HTTP timeout on PR #201");
+                }
+                return Task.FromResult<int?>(88);
+            });
+
+        var service = new MilestoneBackfillSweepService(_gitHub, _resolver, options, NullLogger<MilestoneBackfillSweepService>.Instance)
+        {
+            StartupDelay = TimeSpan.Zero
+        };
+
+        var ex = await Record.ExceptionAsync(() => service.RunSweepAsync(CancellationToken.None));
+        Assert.Null(ex);
+        await _gitHub.Received(1).SetIssueMilestoneAsync("owner", "repo", 202, 88, Arg.Any<CancellationToken>());
+    }
+
     private sealed class TestableMilestoneBackfillSweepService : MilestoneBackfillSweepService
     {
         public TestableMilestoneBackfillSweepService(

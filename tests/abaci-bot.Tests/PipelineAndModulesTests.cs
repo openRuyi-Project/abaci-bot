@@ -549,6 +549,176 @@ public class PipelineAndModulesTests
     }
 
     [Fact]
+    public async Task PullRequestPipeline_LabelRecoverySucceeded_AppliesMilestoneAndCommentsOnce()
+    {
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(10);
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                var ctx = ci.Arg<PullRequestContext>();
+                ctx.LabelsToAdd.Add(GitHubLabels.WorkflowInReview);
+                ctx.TargetMilestone = 42;
+                ctx.AddPendingComment("#### Recovered Summary");
+                ctx.PendingNotices.Add(new NoticeIntent(GovernanceCommentFormatter.WipDraftTipMarker, "Notice after recovery"));
+                return Task.CompletedTask;
+            });
+
+        var gitHub = Substitute.For<IGitHubService>();
+        var mutexEngine = new LabelMutexEngine();
+        var pipeline = new PullRequestPipeline(new[] { module }, mutexEngine, gitHub);
+        var context = CreateMockContext(gitHub, prNumber: 101, existingLabels: Array.Empty<string>());
+
+        var order = new List<string>();
+        var addCalls = 0;
+        gitHub.AddLabelsAsync("owner", "repo", 101, Arg.Any<string[]>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                addCalls++;
+                if (addCalls == 1)
+                {
+                    throw new HttpRequestException("502", null, System.Net.HttpStatusCode.BadGateway);
+                }
+                order.Add("add-retry-ok");
+                return Task.CompletedTask;
+            });
+
+        gitHub.SetIssueMilestoneAsync("owner", "repo", 101, 42, Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                order.Add("milestone");
+                return Task.CompletedTask;
+            });
+
+        gitHub.CreateCommentAsync("owner", "repo", 101, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                var body = ci.ArgAt<string>(3);
+                order.Add(body.Contains("Notice after recovery", StringComparison.Ordinal) ? "notice" : "comment");
+                return Task.FromResult(new IssueComment());
+            });
+
+        var emptyPr = (PullRequest)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(PullRequest));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Labels))?.SetValue(emptyPr, Array.Empty<Label>());
+        gitHub.GetPullRequestAsync("owner", "repo", 101, Arg.Any<CancellationToken>())
+            .Returns(emptyPr);
+
+        await pipeline.ExecuteAsync(context);
+
+        Assert.Equal(2, addCalls);
+        Assert.Equal(new[] { "add-retry-ok", "milestone", "comment", "notice" }, order);
+        await gitHub.Received(1).SetIssueMilestoneAsync("owner", "repo", 101, 42, Arg.Any<CancellationToken>());
+        await gitHub.Received(2).CreateCommentAsync("owner", "repo", 101, Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task PullRequestPipeline_LabelRecoveryFailed_ThrowsAggregateExceptionWithoutMilestoneOrComments()
+    {
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(10);
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                var ctx = ci.Arg<PullRequestContext>();
+                ctx.LabelsToAdd.Add(GitHubLabels.WorkflowInReview);
+                ctx.TargetMilestone = 42;
+                ctx.AddPendingComment("#### Should Not Post");
+                ctx.PendingNotices.Add(new NoticeIntent(GovernanceCommentFormatter.WipDraftTipMarker, "Notice Should Not Post"));
+                return Task.CompletedTask;
+            });
+
+        var gitHub = Substitute.For<IGitHubService>();
+        var mutexEngine = new LabelMutexEngine();
+        var pipeline = new PullRequestPipeline(new[] { module }, mutexEngine, gitHub);
+        var context = CreateMockContext(gitHub, prNumber: 102, existingLabels: Array.Empty<string>());
+
+        gitHub.AddLabelsAsync("owner", "repo", 102, Arg.Any<string[]>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new HttpRequestException("502", null, System.Net.HttpStatusCode.BadGateway));
+
+        var initialPr = (PullRequest)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(PullRequest));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Labels))?.SetValue(initialPr, Array.Empty<Label>());
+        var prCalls = 0;
+        gitHub.GetPullRequestAsync("owner", "repo", 102, Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                prCalls++;
+                if (prCalls == 1)
+                {
+                    return Task.FromResult<PullRequest?>(initialPr);
+                }
+                throw new InvalidOperationException("Simulated recovery fetch failure");
+            });
+
+        await Assert.ThrowsAsync<AggregateException>(() => pipeline.ExecuteAsync(context));
+
+        await gitHub.DidNotReceive().SetIssueMilestoneAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<int?>(), Arg.Any<CancellationToken>());
+        await gitHub.DidNotReceive().CreateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task PullRequestPipeline_LabelRecoverySucceededAndMilestoneFails_StillDeliversCommentsAndNoticesAndRecordsHealth()
+    {
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(10);
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                var ctx = ci.Arg<PullRequestContext>();
+                ctx.LabelsToAdd.Add(GitHubLabels.WorkflowInReview);
+                ctx.TargetMilestone = 42;
+                ctx.AddPendingComment("#### Comment after recovery and milestone failure");
+                ctx.PendingNotices.Add(new NoticeIntent(GovernanceCommentFormatter.WipDraftTipMarker, "Notice after recovery and milestone failure"));
+                return Task.CompletedTask;
+            });
+
+        var gitHub = Substitute.For<IGitHubService>();
+        var mutexEngine = new LabelMutexEngine();
+        var health = new RuntimeHealthState();
+        var pipeline = new PullRequestPipeline(new[] { module }, mutexEngine, gitHub, runtimeHealth: health);
+        var context = CreateMockContext(gitHub, prNumber: 103, existingLabels: Array.Empty<string>());
+
+        var addCalls = 0;
+        gitHub.AddLabelsAsync("owner", "repo", 103, Arg.Any<string[]>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                addCalls++;
+                if (addCalls == 1)
+                {
+                    throw new HttpRequestException("502", null, System.Net.HttpStatusCode.BadGateway);
+                }
+                return Task.CompletedTask;
+            });
+
+        gitHub.SetIssueMilestoneAsync("owner", "repo", 103, 42, Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new InvalidOperationException("Milestone failure after label recovery"));
+
+        var postedBodies = new List<string>();
+        gitHub.CreateCommentAsync("owner", "repo", 103, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                postedBodies.Add(ci.ArgAt<string>(3));
+                return Task.FromResult(new IssueComment());
+            });
+
+        var emptyPr = (PullRequest)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(PullRequest));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Labels))?.SetValue(emptyPr, Array.Empty<Label>());
+        gitHub.GetPullRequestAsync("owner", "repo", 103, Arg.Any<CancellationToken>())
+            .Returns(emptyPr);
+
+        await pipeline.ExecuteAsync(context);
+
+        Assert.Equal(2, addCalls);
+        await gitHub.Received(1).SetIssueMilestoneAsync("owner", "repo", 103, 42, Arg.Any<CancellationToken>());
+        Assert.Equal(2, postedBodies.Count);
+        Assert.Contains(postedBodies, b => b.Contains("Comment after recovery and milestone failure", StringComparison.Ordinal));
+        Assert.Contains(postedBodies, b => b.Contains("Notice after recovery and milestone failure", StringComparison.Ordinal));
+        Assert.Contains("Milestone assignment failure", health.GetLastError().LastError, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task PullRequestPipeline_RecoveryFailure_ThrowsAggregateException()
     {
         var module = Substitute.For<IPullRequestModule>();

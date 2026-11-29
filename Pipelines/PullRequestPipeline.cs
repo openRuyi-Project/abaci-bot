@@ -24,6 +24,7 @@ public class PullRequestPipeline
     private readonly ILogger<PullRequestPipeline>? _logger;
     private readonly RuntimeHealthState? _runtimeHealth;
     private readonly TimeSpan _recoveryTimeout;
+    private readonly TimeSpan _milestoneTimeout;
     private readonly Func<TimeSpan, CancellationToken, Task> _commentRetryDelayAsync;
     private readonly TimeProvider _timeProvider;
     private readonly IEphemeralCommentGateway? _commentGateway;
@@ -39,6 +40,7 @@ public class PullRequestPipeline
     /// restoring consistent label state on the remote repository.
     /// </summary>
     public static readonly TimeSpan DefaultRecoveryTimeout = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan DefaultMilestoneTimeout = TimeSpan.FromSeconds(10);
 
     public PullRequestPipeline(
         IEnumerable<IPullRequestModule> modules,
@@ -52,7 +54,8 @@ public class PullRequestPipeline
         RuntimeHealthState? runtimeHealth = null,
         IBotIdentityProvider? botIdentity = null,
         TimeProvider? timeProvider = null,
-        IEphemeralCommentGateway? commentGateway = null)
+        IEphemeralCommentGateway? commentGateway = null,
+        TimeSpan? milestoneTimeout = null)
     {
         _modules = modules.OrderBy(m => m.Priority).ToList();
         _mutexEngine = mutexEngine;
@@ -60,6 +63,9 @@ public class PullRequestPipeline
         _logger = logger;
         _runtimeHealth = runtimeHealth;
         _recoveryTimeout = recoveryTimeout ?? DefaultRecoveryTimeout;
+        _milestoneTimeout = milestoneTimeout is { Ticks: > 0 } && milestoneTimeout.Value <= TimeSpan.FromMilliseconds(int.MaxValue)
+            ? milestoneTimeout.Value
+            : DefaultMilestoneTimeout;
         _formatter = formatter ?? new GovernanceCommentFormatter();
         _localeResolver = localeResolver;
         _botIdentity = botIdentity ?? gitHubService as IBotIdentityProvider;
@@ -202,13 +208,13 @@ public class PullRequestPipeline
         var diff = _mutexEngine.ComputeDiff(context.ExistingLabels, context.LabelsToAdd, context.LabelsToRemove);
         var tracker = new WriteTracker();
 
+        // Keep automated label recovery scoped strictly to ApplyDiffAsync so milestone assignment and
+        // comment/notice delivery execute once afterward without entering label recovery or requiring catch filters.
         try
         {
             await ApplyDiffAsync(context, diff, tracker, cancellationToken);
-            await FlushPendingCommentsAsync(context, cancellationToken);
-            await FlushPendingNoticesAsync(context, cancellationToken);
         }
-        catch (Exception ex) when (ex is not CommentPostingTransientException)
+        catch (Exception ex)
         {
             // If cancellation is requested before any write attempt was sent to GitHub,
             // fail-fast without attempting recovery because remote state has not been touched.
@@ -268,9 +274,6 @@ public class PullRequestPipeline
                 _logger?.LogInformation(
                     "Automated recovery succeeded for pull request {Owner}/{Repo}#{PrNumber} after initial write failure (initial writes: {InitialWrites}, recovery writes: {RecoveryWrites}).",
                     context.Owner, context.Repo, context.PrNumber, tracker.CompletedWrites, recoveryTracker?.CompletedWrites ?? 0);
-
-                await FlushPendingCommentsAsync(context, cancellationToken);
-                await FlushPendingNoticesAsync(context, cancellationToken);
             }
             else
             {
@@ -287,6 +290,8 @@ public class PullRequestPipeline
         }
 
         await ApplyMilestoneAsync(context, cancellationToken);
+        await FlushPendingCommentsAsync(context, cancellationToken);
+        await FlushPendingNoticesAsync(context, cancellationToken);
     }
 
     private async Task ApplyMilestoneAsync(PullRequestContext context, CancellationToken cancellationToken)
@@ -299,28 +304,35 @@ public class PullRequestPipeline
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            using var milestoneCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            milestoneCts.CancelAfter(_milestoneTimeout);
             await _gitHubService.SetIssueMilestoneAsync(
                 context.Owner,
                 context.Repo,
                 context.PrNumber,
                 context.TargetMilestone.Value,
-                cancellationToken);
+                milestoneCts.Token);
 
             _logger?.LogInformation(
                 "Successfully assigned milestone {Milestone} to pull request {Owner}/{Repo}#{PrNumber}",
                 context.TargetMilestone.Value, context.Owner, context.Repo, context.PrNumber);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
         catch (Exception ex)
         {
-            // Milestone assignment failure does not roll back or invalidate label synchronization (isolated channel 3)
+            // Non-cancellation milestone assignment failure (including per-request HTTP timeouts) does not roll back
+            // label synchronization or abort comment/notice delivery.
             _logger?.LogWarning(
                 ex,
                 "Failed to assign milestone {Milestone} to pull request {Owner}/{Repo}#{PrNumber}. Label synchronization remains unaffected.",
                 context.TargetMilestone.Value, context.Owner, context.Repo, context.PrNumber);
+            _runtimeHealth?.RecordError(
+                nameof(PullRequestPipeline),
+                ex,
+                $"Milestone assignment failure on {context.Owner}/{context.Repo}#{context.PrNumber}");
         }
     }
 

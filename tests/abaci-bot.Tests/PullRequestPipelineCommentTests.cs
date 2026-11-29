@@ -210,6 +210,8 @@ public class PullRequestPipelineCommentTests
                 var ctx = callInfo.Arg<PullRequestContext>();
                 ctx.LabelsToAdd.Add(GitHubLabels.WorkflowComplete);
                 ctx.TargetMilestone = 42;
+                ctx.AddPendingComment("#### After milestone error");
+                ctx.PendingNotices.Add(new NoticeIntent(GovernanceCommentFormatter.WipDraftTipMarker, "Notice after milestone error"));
             });
 
         _gitHub.SetIssueMilestoneAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
@@ -218,7 +220,10 @@ public class PullRequestPipelineCommentTests
         var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub);
         var context = CreateContext();
 
-        var ex = await Record.ExceptionAsync(() => pipeline.ExecuteAsync(context, CancellationToken.None));
+        var execTask = pipeline.ExecuteAsync(context, CancellationToken.None);
+        var completed = await Task.WhenAny(execTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(execTask, completed);
+        var ex = await Record.ExceptionAsync(() => execTask);
         Assert.Null(ex);
         await _gitHub.Received(1).AddLabelsAsync(
             "openRuyi-Project",
@@ -228,6 +233,7 @@ public class PullRequestPipelineCommentTests
             Arg.Any<CancellationToken>());
         await _gitHub.DidNotReceive().RemoveLabelAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), GitHubLabels.WorkflowComplete, Arg.Any<CancellationToken>());
+        await _gitHub.Received(2).CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -241,15 +247,214 @@ public class PullRequestPipelineCommentTests
             {
                 var ctx = callInfo.Arg<PullRequestContext>();
                 ctx.TargetMilestone = 42;
+                ctx.AddPendingComment("#### Deferred on cancel");
+                ctx.PendingNotices.Add(new NoticeIntent(GovernanceCommentFormatter.WipDraftTipMarker, "Deferred notice on cancel"));
             });
 
+        using var cts = new CancellationTokenSource();
         _gitHub.SetIssueMilestoneAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
-            .Returns<Task>(_ => throw new OperationCanceledException());
+            .Returns<Task>(_ =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            });
 
         var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub);
         var context = CreateContext();
 
-        await Assert.ThrowsAsync<OperationCanceledException>(() => pipeline.ExecuteAsync(context, CancellationToken.None));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pipeline.ExecuteAsync(context, cts.Token));
+        await _gitHub.DidNotReceive().CreateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_TargetMilestoneHttpTimeout_LogsWarningAndStillDeliversCommentsAndNotices()
+    {
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(10);
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(callInfo =>
+            {
+                var ctx = callInfo.Arg<PullRequestContext>();
+                ctx.TargetMilestone = 42;
+                ctx.AddPendingComment("#### Delivered after milestone HTTP timeout");
+                ctx.PendingNotices.Add(new NoticeIntent(GovernanceCommentFormatter.WipDraftTipMarker, "Notice after milestone HTTP timeout"));
+            });
+
+        var milestoneTokenCanBeCanceled = false;
+        _gitHub.SetIssueMilestoneAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(ci =>
+            {
+                milestoneTokenCanBeCanceled = ci.Arg<CancellationToken>().CanBeCanceled;
+                throw new TaskCanceledException("Simulated HttpClient timeout");
+            });
+
+        var health = new RuntimeHealthState();
+        var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub, runtimeHealth: health);
+        var context = CreateContext();
+
+        var execTask = pipeline.ExecuteAsync(context, CancellationToken.None);
+        var completed = await Task.WhenAny(execTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(execTask, completed);
+        var ex = await Record.ExceptionAsync(() => execTask);
+        Assert.Null(ex);
+        Assert.True(milestoneTokenCanBeCanceled);
+        await _gitHub.Received(2).CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>());
+        Assert.Contains("Milestone assignment failure", health.GetLastError().LastError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_TargetMilestoneCancelledAfterLabelWrite_DoesNotTriggerLabelRecovery()
+    {
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(10);
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(callInfo =>
+            {
+                var ctx = callInfo.Arg<PullRequestContext>();
+                ctx.LabelsToAdd.Add(GitHubLabels.WorkflowComplete);
+                ctx.TargetMilestone = 42;
+                ctx.AddPendingComment("#### Deferred after cancelled milestone");
+            });
+
+        using var cts = new CancellationTokenSource();
+        _gitHub.SetIssueMilestoneAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            });
+
+        var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub);
+        var context = CreateContext();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pipeline.ExecuteAsync(context, cts.Token));
+
+        await _gitHub.Received(1).AddLabelsAsync(
+            "openRuyi-Project", "openRuyi", 77, Arg.Any<string[]>(), Arg.Any<CancellationToken>());
+        await _gitHub.DidNotReceive().CreateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_CommentTransientFailureAfterLabelWrite_DoesNotTriggerLabelRecovery()
+    {
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(10);
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(callInfo =>
+            {
+                var ctx = callInfo.Arg<PullRequestContext>();
+                ctx.LabelsToAdd.Add(GitHubLabels.WorkflowComplete);
+                ctx.TargetMilestone = 88;
+                ctx.AddPendingComment("#### Transient failure after label write");
+            });
+
+        _gitHub.CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new HttpRequestException("503", null, HttpStatusCode.ServiceUnavailable));
+
+        var pipeline = new PullRequestPipeline(
+            new[] { module },
+            _mutexEngine,
+            _gitHub,
+            commentRetryDelayAsync: (_, _) => Task.CompletedTask);
+        var context = CreateContext();
+
+        var thrown = await Assert.ThrowsAnyAsync<Exception>(() => pipeline.ExecuteAsync(context, CancellationToken.None));
+        Assert.Equal("CommentPostingTransientException", thrown.GetType().Name);
+
+        await _gitHub.Received(1).AddLabelsAsync(
+            "openRuyi-Project", "openRuyi", 77, Arg.Any<string[]>(), Arg.Any<CancellationToken>());
+        await _gitHub.Received(1).SetIssueMilestoneAsync("openRuyi-Project", "openRuyi", 77, 88, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_TargetMilestoneHangsPastTimeout_TimesOutRecordsHealthAndDeliversCommentsAndNotices()
+    {
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(10);
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(callInfo =>
+            {
+                var ctx = callInfo.Arg<PullRequestContext>();
+                ctx.TargetMilestone = 42;
+                ctx.AddPendingComment("#### Comment after milestone timeout");
+                ctx.PendingNotices.Add(new NoticeIntent(GovernanceCommentFormatter.WipDraftTipMarker, "Notice after milestone timeout"));
+            });
+
+        _gitHub.SetIssueMilestoneAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
+            .Returns(async ci =>
+            {
+                var milestoneCt = ci.Arg<CancellationToken>();
+                Assert.True(milestoneCt.CanBeCanceled);
+                await Task.Delay(Timeout.Infinite, milestoneCt);
+            });
+
+        var postedBodies = new List<string>();
+        _gitHub.CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                postedBodies.Add(ci.ArgAt<string>(3));
+                return Task.FromResult(new IssueComment());
+            });
+
+        var health = new RuntimeHealthState();
+        var pipeline = new PullRequestPipeline(
+            new[] { module },
+            _mutexEngine,
+            _gitHub,
+            runtimeHealth: health,
+            milestoneTimeout: TimeSpan.FromMilliseconds(50));
+        var context = CreateContext();
+
+        var execTask = pipeline.ExecuteAsync(context, CancellationToken.None);
+        var completed = await Task.WhenAny(execTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(execTask, completed);
+        var ex = await Record.ExceptionAsync(() => execTask);
+        Assert.Null(ex);
+        await _gitHub.Received(1).SetIssueMilestoneAsync("openRuyi-Project", "openRuyi", 77, 42, Arg.Any<CancellationToken>());
+        Assert.Equal(2, postedBodies.Count);
+        Assert.Contains(postedBodies, b => b.Contains("Comment after milestone timeout", StringComparison.Ordinal));
+        Assert.Contains(postedBodies, b => b.Contains("Notice after milestone timeout", StringComparison.Ordinal));
+        Assert.Contains("Milestone assignment failure", health.GetLastError().LastError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_CommentCancelledAfterLabelWrite_DoesNotTriggerLabelRecovery()
+    {
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(10);
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(callInfo =>
+            {
+                var ctx = callInfo.Arg<PullRequestContext>();
+                ctx.LabelsToAdd.Add(GitHubLabels.WorkflowComplete);
+                ctx.TargetMilestone = 88;
+                ctx.AddPendingComment("#### Cancelled during comment flush");
+                ctx.PendingNotices.Add(new NoticeIntent(GovernanceCommentFormatter.WipDraftTipMarker, "Should not run after comment cancel"));
+            });
+
+        using var cts = new CancellationTokenSource();
+        _gitHub.CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            });
+
+        var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub);
+        var context = CreateContext();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pipeline.ExecuteAsync(context, cts.Token));
+
+        await _gitHub.Received(1).AddLabelsAsync(
+            "openRuyi-Project", "openRuyi", 77, Arg.Any<string[]>(), Arg.Any<CancellationToken>());
+        await _gitHub.Received(1).GetPullRequestAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>());
+        await _gitHub.Received(1).SetIssueMilestoneAsync("openRuyi-Project", "openRuyi", 77, 88, Arg.Any<CancellationToken>());
+        await _gitHub.Received(1).CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -1279,6 +1484,37 @@ public class PullRequestPipelineCommentTests
 
         await _gitHub.Received(1).CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>());
         await _gitHub.DidNotReceive().UpdateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_WhenCommentPostingThrowsTransientError_StillAppliesTargetMilestone()
+    {
+        var milestoneModule = Substitute.For<IPullRequestModule>();
+        milestoneModule.Priority.Returns(60);
+        milestoneModule.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        milestoneModule.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(ci =>
+            {
+                var ctx = ci.Arg<PullRequestContext>();
+                ctx.TargetMilestone = 88;
+                ctx.AddPendingComment("#### Needs retry");
+            });
+
+        _gitHub.CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new HttpRequestException("503", null, HttpStatusCode.ServiceUnavailable));
+
+        var pipeline = new PullRequestPipeline(
+            new[] { milestoneModule },
+            _mutexEngine,
+            _gitHub,
+            commentRetryDelayAsync: (_, _) => Task.CompletedTask);
+
+        var thrown = await Assert.ThrowsAnyAsync<Exception>(() => pipeline.ExecuteAsync(CreateContext("sha-milestone-first"), CancellationToken.None));
+        Assert.Equal("CommentPostingTransientException", thrown.GetType().Name);
+        var inner = Assert.IsType<HttpRequestException>(thrown.InnerException);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, inner.StatusCode);
+
+        await _gitHub.Received(1).SetIssueMilestoneAsync("openRuyi-Project", "openRuyi", 77, 88, Arg.Any<CancellationToken>());
     }
 
     private sealed class MutableTimeProvider : TimeProvider
