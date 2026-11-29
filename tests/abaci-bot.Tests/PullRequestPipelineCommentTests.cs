@@ -966,11 +966,15 @@ public class PullRequestPipelineCommentTests
                 return Task.FromException(new HttpRequestException("502 after commit", null, HttpStatusCode.BadGateway));
             });
 
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+
         var module = new TestCommentModule("#### SPDX Finding", 50);
         var pipeline = new PullRequestPipeline(
             new[] { module },
             _mutexEngine,
             _gitHub,
+            botIdentity: botIdentity,
             commentRetryDelayAsync: (_, _) => Task.CompletedTask);
 
         await pipeline.ExecuteAsync(CreateContext("sha-inline-dedup"), CancellationToken.None);
@@ -1012,16 +1016,19 @@ public class PullRequestPipelineCommentTests
                 return Task.CompletedTask;
             });
 
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+
         // Case A: new section ALREADY exists inside remote gate comment -> skip both update and create
         var alreadyCoveredModule = new TestCommentModule("> [!IMPORTANT]\n> Hold", 50);
-        var pipeline = new PullRequestPipeline(new[] { alreadyCoveredModule }, _mutexEngine, _gitHub);
+        var pipeline = new PullRequestPipeline(new[] { alreadyCoveredModule }, _mutexEngine, _gitHub, botIdentity: botIdentity);
         await pipeline.ExecuteAsync(CreateContext("sha-gate-preserve"), CancellationToken.None);
         Assert.Empty(createdSeparate);
         await _gitHub.DidNotReceive().UpdateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
 
         // Case B: distinct gate-free section -> leave gate comment untouched and create separate comment
         var distinctModule = new TestCommentModule("#### Separate SPDX Advisory", 50);
-        var pipeline2 = new PullRequestPipeline(new[] { distinctModule }, _mutexEngine, _gitHub);
+        var pipeline2 = new PullRequestPipeline(new[] { distinctModule }, _mutexEngine, _gitHub, botIdentity: botIdentity);
         await pipeline2.ExecuteAsync(CreateContext("sha-gate-preserve"), CancellationToken.None);
         var created = Assert.Single(createdSeparate);
         Assert.Contains("Separate SPDX Advisory", created, StringComparison.Ordinal);
@@ -1043,7 +1050,7 @@ public class PullRequestPipelineCommentTests
         typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(spoofedHuman, 401L);
         typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(spoofedHuman, $"Fake {marker}");
         var humanUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
-        typeof(User).GetProperty(nameof(User.Login))?.SetValue(humanUser, "abaci-bot");
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(humanUser, "spoof-user");
         typeof(User).GetProperty(nameof(User.Type))?.SetValue(humanUser, AccountType.User);
         typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(spoofedHuman, humanUser);
 
@@ -1128,7 +1135,9 @@ public class PullRequestPipelineCommentTests
         module.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
             .Do(ci => ci.Arg<PullRequestContext>().AddPendingComment(nextSection));
 
-        var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub, botIdentity: botIdentity);
 
         await pipeline.ExecuteAsync(CreateContext("same-sha-multi"), CancellationToken.None);
 
@@ -1141,6 +1150,134 @@ public class PullRequestPipelineCommentTests
         Assert.Equal(2, remoteComments.Count);
         Assert.Contains(remoteComments, c => c.Body.Contains("Section A (SPDX)", StringComparison.Ordinal));
         Assert.Contains(remoteComments, c => c.Body.Contains("Section B (CVE)", StringComparison.Ordinal));
+        await _gitHub.DidNotReceive().UpdateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_PatUserAuthoredConsolidatedComment_IsReusedIdempotently_WhilePatBotAccountRejected()
+    {
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-pat");
+        botIdentity.IsPatMode.Returns(true);
+
+        var marker = PullRequestPipeline.BuildConsolidatedCommentMarker(
+            "sha-pat-idempotent",
+            string.Empty,
+            PullRequestEventType.PullRequest,
+            new[] { new abaci_bot.Contexts.PendingCommentSection("#### PAT Mode Section", false) });
+
+        var spoofBotAccount = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(spoofBotAccount, 949L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(spoofBotAccount, $"Fake bot in PAT mode\n\n{marker}");
+        var spoofBotUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(spoofBotUser, "abaci-pat[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(spoofBotUser, AccountType.Bot);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(spoofBotAccount, spoofBotUser);
+
+        var remoteComments = new List<IssueComment> { spoofBotAccount };
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>())
+            .Returns(_ => remoteComments.ToList());
+        _gitHub.CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                var body = ci.ArgAt<string>(3);
+                var comment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+                typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(comment, 950L + remoteComments.Count);
+                typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(comment, body);
+                var patUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+                typeof(User).GetProperty(nameof(User.Login))?.SetValue(patUser, "abaci-pat");
+                typeof(User).GetProperty(nameof(User.Type))?.SetValue(patUser, AccountType.User);
+                typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(comment, patUser);
+                remoteComments.Add(comment);
+                return Task.CompletedTask;
+            });
+
+        var module = new TestCommentModule("#### PAT Mode Section", 50);
+        var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub, botIdentity: botIdentity);
+
+        // Run 1 ignores abaci-pat[bot] and creates the genuine PAT User comment; Run 2 reuses it.
+        await pipeline.ExecuteAsync(CreateContext("sha-pat-idempotent"), CancellationToken.None);
+        await pipeline.ExecuteAsync(CreateContext("sha-pat-idempotent"), CancellationToken.None);
+
+        Assert.Equal(2, remoteComments.Count);
+        await _gitHub.Received(1).CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await _gitHub.DidNotReceive().UpdateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_AppModeBareSlugPlainUserComment_IsRejectedAndNotOverwritten()
+    {
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-spoofapp");
+        botIdentity.IsPatMode.Returns(false);
+
+        var marker = PullRequestPipeline.BuildConsolidatedCommentMarker(
+            "sha-bare-slug",
+            string.Empty,
+            PullRequestEventType.PullRequest,
+            new[] { new abaci_bot.Contexts.PendingCommentSection("#### Genuine Finding", false) });
+
+        var bareSlugHuman = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(bareSlugHuman, 970L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(bareSlugHuman, $"Human comment spoofing bare slug\n\n{marker}");
+        var bareSlugUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(bareSlugUser, "abaci-spoofapp");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(bareSlugUser, AccountType.User);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(bareSlugHuman, bareSlugUser);
+
+        var remoteComments = new List<IssueComment> { bareSlugHuman };
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>())
+            .Returns(_ => remoteComments.ToList());
+        _gitHub.CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                var created = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+                typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(created, 971L);
+                typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(created, ci.ArgAt<string>(3));
+                remoteComments.Add(created);
+                return Task.CompletedTask;
+            });
+
+        var module = new TestCommentModule("#### Genuine Finding", 50);
+        var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub, botIdentity: botIdentity);
+
+        await pipeline.ExecuteAsync(CreateContext("sha-bare-slug"), CancellationToken.None);
+
+        Assert.Equal(2, remoteComments.Count);
+        Assert.Contains("Human comment spoofing bare slug", remoteComments[0].Body, StringComparison.Ordinal);
+        await _gitHub.DidNotReceive().UpdateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_WhenBotIdentityUnresolved_FailsClosedAndDoesNotReuseForeignBotComment()
+    {
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>())
+            .Returns<Task<string>>(_ => throw new InvalidOperationException("Identity lookup unavailable"));
+
+        var marker = PullRequestPipeline.BuildConsolidatedCommentMarker(
+            "sha-unresolved-id",
+            string.Empty,
+            PullRequestEventType.PullRequest,
+            new[] { new abaci_bot.Contexts.PendingCommentSection("#### Genuine Section", false) });
+
+        var foreignBot = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(foreignBot, 980L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(foreignBot, $"Foreign bot body\n\n{marker}");
+        var foreignUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(foreignUser, "unrelated-other-bot[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(foreignUser, AccountType.Bot);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(foreignBot, foreignUser);
+
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>())
+            .Returns(new[] { foreignBot });
+
+        var module = new TestCommentModule("#### Genuine Section", 50);
+        var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub, botIdentity: botIdentity);
+
+        await pipeline.ExecuteAsync(CreateContext("sha-unresolved-id"), CancellationToken.None);
+
+        await _gitHub.Received(1).CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>());
         await _gitHub.DidNotReceive().UpdateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<long>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
 

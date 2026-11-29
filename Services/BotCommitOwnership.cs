@@ -52,6 +52,36 @@ internal static class BotCommitOwnership
             requireLive: requireLiveWhenProviderPresent && botIdentity != null);
     }
 
+    public static async Task<(string? ResolvedLogin, bool IsPatMode)> ResolveOwnBotCommentIdentityAsync(
+        IBotIdentityProvider? botIdentity,
+        string? configuredBotLogin,
+        bool configuredPatMode = false,
+        CancellationToken ct = default)
+    {
+        if (botIdentity != null)
+        {
+            try
+            {
+                var liveLogin = await botIdentity.GetBotLoginAsync(ct);
+                if (!string.IsNullOrWhiteSpace(liveLogin))
+                {
+                    return (liveLogin.Trim(), botIdentity.IsPatMode || configuredPatMode);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Fall through to configured fallback identity if provided.
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(configuredBotLogin))
+        {
+            return (configuredBotLogin.Trim(), configuredPatMode || (botIdentity?.IsPatMode ?? false));
+        }
+
+        return (null, false);
+    }
+
     public static bool IsOwnBotLogin(string? login, IReadOnlySet<string> ownLogins)
     {
         if (string.IsNullOrWhiteSpace(login) || ownLogins.Count == 0)
@@ -100,6 +130,37 @@ internal static class BotCommitOwnership
         }
 
         return true;
+    }
+
+    public static bool IsOwnBotComment(
+        Octokit.IssueComment? comment,
+        string? resolvedBotLogin,
+        bool isPatMode)
+    {
+        if (comment?.User == null || string.IsNullOrWhiteSpace(resolvedBotLogin))
+        {
+            return false;
+        }
+
+        var authorLogin = comment.User.Login?.Trim();
+        if (string.IsNullOrWhiteSpace(authorLogin))
+        {
+            return false;
+        }
+
+        var trimmedResolved = resolvedBotLogin.Trim();
+        if (isPatMode)
+        {
+            return comment.User.Type != Octokit.AccountType.Bot &&
+                   string.Equals(authorLogin, trimmedResolved, StringComparison.OrdinalIgnoreCase);
+        }
+
+        const string botSuffix = "[bot]";
+        var expectedAppLogin = trimmedResolved.EndsWith(botSuffix, StringComparison.OrdinalIgnoreCase)
+            ? trimmedResolved
+            : $"{trimmedResolved}{botSuffix}";
+        return comment.User.Type == Octokit.AccountType.Bot &&
+               string.Equals(authorLogin, expectedAppLogin, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void AddIdentityVariants(HashSet<string> set, string? rawLogin)

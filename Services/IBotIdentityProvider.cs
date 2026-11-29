@@ -9,4 +9,10 @@ public interface IBotIdentityProvider
     /// Returns the GitHub mention handle for the bot (authenticated PAT user login or GitHub App slug).
     /// </summary>
     Task<string> GetBotLoginAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Returns <c>true</c> when GitHub API calls authenticate as a personal access token (PAT) user
+    /// rather than a GitHub App installation (<c>&lt;slug&gt;[bot]</c>).
+    /// </summary>
+    bool IsPatMode => false;
 }

@@ -66,6 +66,9 @@ public class ObsPostMergeVerifierTests
             - **Synchronized Commit**: `sha123`
             """;
         typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(existingComment, oldBody);
+        var botCommentUser = CreateBotUser("aqua-rium[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botCommentUser, AccountType.Bot);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(existingComment, botCommentUser);
 
         gitHubMock.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 42, Arg.Any<CancellationToken>())
             .Returns(new[] { existingComment });
@@ -128,6 +131,9 @@ public class ObsPostMergeVerifierTests
             - **Synchronized Commit**: `sha123`
             """;
         typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(existingComment, matchingBody);
+        var botCommentUser = CreateBotUser("aqua-rium[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botCommentUser, AccountType.Bot);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(existingComment, botCommentUser);
 
         gitHubMock.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 42, Arg.Any<CancellationToken>())
             .Returns(new[] { existingComment });
@@ -1866,6 +1872,78 @@ public class ObsPostMergeVerifierTests
         await gitHubMock.DidNotReceive().DeleteRefAsync("owner", "repo", "autoupdate/pkg-null-user", Arg.Any<CancellationToken>());
         await gitHubMock.DidNotReceive().DeleteRefAsync("owner", "repo", "autoupdate/pkg-human-tip", Arg.Any<CancellationToken>());
         await gitHubMock.DidNotReceive().DeleteRefAsync("owner", "repo", "autoupdate/pkg-reconcile-human", Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task VerifyMergedPullRequestsAsync_IgnoresHumanObsVerificationComment_AndFallsBackToCreateOnUpdateError()
+    {
+        var gitHubMock = Substitute.For<IGitHubService>();
+        var obsServiceMock = Substitute.For<IObsBuildService>();
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("aqua-rium");
+        botIdentity.IsPatMode.Returns(false);
+
+        var options = Microsoft.Extensions.Options.Options.Create(new PackageUpdateOptions
+        {
+            TargetRepository = "openRuyi-Project/openRuyi",
+            DryRun = false,
+            Obs = new ObsOptions { Project = "openruyi", TargetRepository = "riscv64", TargetArch = "riscv64" }
+        });
+
+        var pr = (PullRequest)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(PullRequest));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Number))?.SetValue(pr, 401);
+        typeof(PullRequest).GetProperty(nameof(PullRequest.User))?.SetValue(pr, CreateBotUser("aqua-rium[bot]"));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Title))?.SetValue(pr, "SPECS: bump curl to 8.21.0");
+        typeof(PullRequest).GetProperty(nameof(PullRequest.MergeCommitSha))?.SetValue(pr, "sha401");
+        var headRef = (GitReference)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GitReference));
+        typeof(GitReference).GetProperty(nameof(GitReference.Ref))?.SetValue(headRef, "autoupdate/curl");
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Head))?.SetValue(pr, headRef);
+
+        gitHubMock.SearchMergedPullRequestsAsync("openRuyi-Project", "openRuyi", Arg.Any<string>(), Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>())
+            .Returns(new[] { pr });
+        obsServiceMock.GetPackageServiceRevisionAsync("openruyi", "curl", Arg.Any<CancellationToken>()).Returns("sha401");
+        obsServiceMock.GetPackageBuildResultAsync("openruyi", "curl", "riscv64", "riscv64", Arg.Any<CancellationToken>())
+            .Returns(new ObsPackageBuildResult("openruyi", "curl", "riscv64", "riscv64", ObsStatusCode.Succeeded, "succeeded"));
+
+        // Case 1: Human user spoofed "### OBS Build Verification" matching Status & Synchronized Commit -> MUST be ignored and genuine comment created.
+        var humanComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(humanComment, 501L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(humanComment,
+            "### OBS Build Verification\n- **Status**: `Succeeded` (`succeeded`)\n- **Synchronized Commit**: `sha401`");
+        var humanUser = CreateBotUser("aqua-rium");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(humanUser, AccountType.User);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(humanComment, humanUser);
+
+        gitHubMock.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 401, Arg.Any<CancellationToken>())
+            .Returns(new[] { humanComment });
+
+        var verifier = new ObsPostMergeVerifier(gitHubMock, obsServiceMock, options, botIdentity: botIdentity);
+        await verifier.VerifyMergedPullRequestsAsync("openRuyi-Project/openRuyi");
+
+        await gitHubMock.DidNotReceive().UpdateCommentAsync(Arg.Any<string>(), Arg.Any<string>(), 501L, Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await gitHubMock.Received(1).CreateCommentAsync("openRuyi-Project", "openRuyi", 401,
+            Arg.Is<string>(b => b.Contains("### OBS Build Verification")), Arg.Any<CancellationToken>());
+
+        // Case 2: Genuine bot comment whose UpdateCommentAsync fails -> falls back to CreateCommentAsync instead of skipping.
+        gitHubMock.ClearReceivedCalls();
+        var genuineComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(genuineComment, 502L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(genuineComment,
+            "### OBS Build Verification\n- **Status**: `Building` (`building`)\n- **Synchronized Commit**: `sha401`");
+        var botAuthor = CreateBotUser("aqua-rium[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botAuthor, AccountType.Bot);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(genuineComment, botAuthor);
+
+        gitHubMock.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 401, Arg.Any<CancellationToken>())
+            .Returns(new[] { genuineComment });
+        gitHubMock.UpdateCommentAsync("openRuyi-Project", "openRuyi", 502L, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new HttpRequestException("404 Not Found"));
+
+        await verifier.VerifyMergedPullRequestsAsync("openRuyi-Project/openRuyi");
+
+        await gitHubMock.Received(1).UpdateCommentAsync("openRuyi-Project", "openRuyi", 502L, Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await gitHubMock.Received(1).CreateCommentAsync("openRuyi-Project", "openRuyi", 401,
+            Arg.Is<string>(b => b.Contains("### OBS Build Verification")), Arg.Any<CancellationToken>());
     }
 
     private sealed class VerifierLogger(List<(Microsoft.Extensions.Logging.LogLevel Level, string Message)> entries)

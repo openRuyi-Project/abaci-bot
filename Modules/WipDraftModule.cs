@@ -19,6 +19,7 @@ public class WipDraftModule : IPullRequestModule
     private readonly IGovernanceCommentFormatter _formatter;
     private readonly IBotIdentityProvider? _botIdentity;
     private readonly string? _configuredBotLogin;
+    private readonly bool _configuredPatMode;
     private readonly RuntimeHealthState? _runtimeHealth;
     private readonly ILogger<WipDraftModule>? _logger;
 
@@ -40,8 +41,9 @@ public class WipDraftModule : IPullRequestModule
         _formatter = formatter ?? new GovernanceCommentFormatter();
         _botIdentity = botIdentity;
         var packageUpdate = packageUpdateOptions?.Value;
-        _configuredBotLogin = !string.IsNullOrWhiteSpace(packageUpdate?.BotPat)
-            ? packageUpdate.BotLogin
+        _configuredPatMode = !string.IsNullOrWhiteSpace(packageUpdate?.BotPat);
+        _configuredBotLogin = _configuredPatMode
+            ? packageUpdate!.BotLogin
             : null;
         _logger = logger;
         _runtimeHealth = runtimeHealth;
@@ -317,13 +319,13 @@ public class WipDraftModule : IPullRequestModule
         PullRequestContext context,
         CancellationToken cancellationToken)
     {
-        var ownBotLogins = await BotCommitOwnership.ResolveOwnBotLoginsAsync(
+        var (resolvedLogin, isPatMode) = await BotCommitOwnership.ResolveOwnBotCommentIdentityAsync(
             _botIdentity,
             _configuredBotLogin,
-            requireLiveWhenProviderPresent: false,
+            _configuredPatMode,
             cancellationToken);
 
-        if (ownBotLogins.Count == 0)
+        if (string.IsNullOrWhiteSpace(resolvedLogin))
         {
             var identityError = new InvalidOperationException(
                 $"Unable to resolve own bot identity for WIP TIP reconciliation on {context.Owner}/{context.Repo}#{context.PrNumber}.");
@@ -363,7 +365,7 @@ public class WipDraftModule : IPullRequestModule
         foreach (var comment in comments)
         {
             if (comment is null ||
-                !BotCommitOwnership.IsOwnBotLogin(comment.User?.Login, ownBotLogins) ||
+                !BotCommitOwnership.IsOwnBotComment(comment, resolvedLogin, isPatMode) ||
                 !TryParseTipKind(comment.Body, out var kind))
             {
                 continue;
@@ -373,6 +375,6 @@ public class WipDraftModule : IPullRequestModule
         }
 
         matches.Sort(static (left, right) => left.Id.CompareTo(right.Id));
-        return (matches, ownBotLogins.FirstOrDefault());
+        return (matches, resolvedLogin);
     }
 }

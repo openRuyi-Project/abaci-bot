@@ -1100,7 +1100,7 @@ public class ConversationGuardServiceTests
         typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(spoofedHumanComment, 909L);
         typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(spoofedHumanComment, $"Spoofed announcement\n\n{lockMarker}");
         var spoofedUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
-        typeof(User).GetProperty(nameof(User.Login))?.SetValue(spoofedUser, "abaci-bot");
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(spoofedUser, "spoof-user");
         typeof(User).GetProperty(nameof(User.Type))?.SetValue(spoofedUser, AccountType.User);
         typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(spoofedHumanComment, spoofedUser);
 
@@ -1150,5 +1150,79 @@ public class ConversationGuardServiceTests
 
         var matchedId = await service.TryFindExistingAnnouncementIdAsync(context, lockMarker, " ", CancellationToken.None);
         Assert.Null(matchedId);
+    }
+
+    [Fact]
+    public async Task HandleCommandAsync_Lock_PatUserAuthoredAnnouncement_ReusedOnRetry_WhilePatBotAccountRejected()
+    {
+        _botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-pat");
+        _botIdentity.IsPatMode.Returns(true);
+
+        var lockMarker = "<!-- abaci-bot:guard-lock:pr-42 -->";
+        var patAnnouncement = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(patAnnouncement, 960L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(patAnnouncement, $"Prior PAT lock notice\n\n{lockMarker}");
+        var patUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(patUser, "abaci-pat");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(patUser, AccountType.User);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(patAnnouncement, patUser);
+
+        var spoofBotAccount = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(spoofBotAccount, 961L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(spoofBotAccount, $"Spoof bot account\n\n{lockMarker}");
+        var spoofBotUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(spoofBotUser, "abaci-pat[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(spoofBotUser, AccountType.Bot);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(spoofBotAccount, spoofBotUser);
+
+        _gitHub.GetIssueCommentsAsync("owner", "repo", 42, Arg.Any<CancellationToken>())
+            .Returns(new[] { patAnnouncement });
+
+        var gateway = Substitute.For<IEphemeralCommentGateway>();
+        gateway.CreateCommentWithMetadataAsync("owner", "repo", 42, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new CreatedCommentRef(999L, "IC_999"));
+        var service = CreateService(commentGateway: gateway);
+        var context = CreateContext("maintainer-user", senderPermission: RepositoryAccessLevel.Maintain);
+
+        await service.HandleCommandAsync(context, "@abaci-pat lock", "maintainer-user", CancellationToken.None);
+
+        await gateway.DidNotReceiveWithAnyArgs().CreateCommentWithMetadataAsync(default!, default!, default, default!, default);
+        await _gitHub.Received(1).LockIssueAsync("owner", "repo", 42, LockReason.TooHeated, Arg.Any<CancellationToken>());
+
+        // When only abaci-pat[bot] (AccountType.Bot) exists under PAT mode, fail closed and post a fresh announcement.
+        _gitHub.ClearReceivedCalls();
+        gateway.ClearReceivedCalls();
+        _gitHub.GetIssueCommentsAsync("owner", "repo", 42, Arg.Any<CancellationToken>())
+            .Returns(new[] { spoofBotAccount });
+        var freshCtx = CreateContext("maintainer-user", senderPermission: RepositoryAccessLevel.Maintain);
+        Assert.Null(await service.TryFindExistingAnnouncementIdAsync(freshCtx, lockMarker, "abaci-pat", CancellationToken.None));
+
+        var unlockOrRetryCtx = CreateContext("maintainer-user", senderPermission: RepositoryAccessLevel.Maintain);
+        await service.HandleCommandAsync(unlockOrRetryCtx, "@abaci-pat lock", "maintainer-user", CancellationToken.None);
+        await gateway.Received(1).CreateCommentWithMetadataAsync("owner", "repo", 42, Arg.Is<string>(s => s.Contains(lockMarker)), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task TryFindExistingAnnouncementIdAsync_AppModeBareSlugPlainUserComment_IsRejected()
+    {
+        _botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-spoofapp");
+        _botIdentity.IsPatMode.Returns(false);
+
+        var lockMarker = "<!-- abaci-bot:guard-lock:pr-42 -->";
+        var bareSlugHumanComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(bareSlugHumanComment, 962L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(bareSlugHumanComment, $"Spoofed bare app slug\n\n{lockMarker}");
+        var bareSlugUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(bareSlugUser, "abaci-spoofapp");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(bareSlugUser, AccountType.User);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(bareSlugHumanComment, bareSlugUser);
+
+        _gitHub.GetIssueCommentsAsync("owner", "repo", 42, Arg.Any<CancellationToken>())
+            .Returns(new[] { bareSlugHumanComment });
+
+        var service = CreateService();
+        var context = CreateContext("maintainer-user", senderPermission: RepositoryAccessLevel.Maintain);
+
+        Assert.Null(await service.TryFindExistingAnnouncementIdAsync(context, lockMarker, "abaci-spoofapp", CancellationToken.None));
     }
 }

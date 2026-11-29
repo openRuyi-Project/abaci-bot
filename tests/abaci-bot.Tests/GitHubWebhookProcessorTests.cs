@@ -4394,6 +4394,94 @@ public class GitHubWebhookProcessorTests
         public WebhookInboxStats GetStats() => inner.GetStats();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ProcessWebhookAsync_WhenTryPersistThrowsStorageError_ReleasesClaimAndAllowsImmediateRedeliver(bool useUnauthorizedAccess)
+    {
+        var inboxDir = Path.Combine(Path.GetTempPath(), $"abaci_r89_persist_fault_{Guid.NewGuid():N}");
+        try
+        {
+            var realInbox = new FileWebhookInboxStore(inboxDir, maxCapacity: 8, maxInboxBytes: 1024 * 1024);
+            var deliveryId = useUnauthorizedAccess ? "del-unauth-fault" : "del-io-fault";
+            var completedTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var throwOnFirstPersist = true;
+
+            var faultyInbox = Substitute.For<IWebhookInboxStore>();
+            faultyInbox.ContainsPending(Arg.Any<string>()).Returns(ci => realInbox.ContainsPending(ci.Arg<string>()));
+            faultyInbox.TryPersist(Arg.Any<PersistedWebhookDelivery>()).Returns(ci =>
+            {
+                if (throwOnFirstPersist)
+                {
+                    throwOnFirstPersist = false;
+                    throw useUnauthorizedAccess
+                        ? new UnauthorizedAccessException("Permission denied writing inbox file")
+                        : new IOException("No space left on device");
+                }
+
+                return realInbox.TryPersist(ci.Arg<PersistedWebhookDelivery>());
+            });
+            faultyInbox.When(s => s.MarkCompleted(Arg.Any<string>())).Do(ci =>
+            {
+                var id = ci.Arg<string>();
+                realInbox.MarkCompleted(id);
+                if (string.Equals(id, deliveryId, StringComparison.Ordinal))
+                {
+                    completedTcs.TrySetResult(id);
+                }
+            });
+
+            var runtimeHealth = new RuntimeHealthState();
+            var fakeTime = new TestFakeTimeProvider(new DateTimeOffset(2026, 11, 29, 15, 0, 0, TimeSpan.Zero));
+            var github = new FakeGitHubService();
+            var config = new ConfigurationManager { ["GitHubApp:TeamName"] = "captains" };
+            var mutex = new abaci_bot.Pipelines.LabelMutexEngine();
+            var lockMgr = new abaci_bot.Pipelines.PullRequestLockManager();
+            var pipeline = new abaci_bot.Pipelines.PullRequestPipeline(
+                new abaci_bot.Pipelines.IPullRequestModule[] { new WorkflowStateModule() }, mutex, github);
+            using var dispatcher = new WebhookDispatcher(capacity: 4, maxConcurrency: 1, maxAttempts: 1, inboxStore: faultyInbox);
+            await dispatcher.StartAsync(CancellationToken.None);
+
+            var processor = new TestGitHubWebhookProcessor(
+                github, config, pipeline, lockMgr, mutex, timeProvider: fakeTime, dispatcher: dispatcher, inboxStore: faultyInbox, runtimeHealth: runtimeHealth);
+
+            var headers = new WebhookHeaders { Event = "pull_request", Delivery = deliveryId };
+            var payload = BuildValidPullRequestOpenedPayload(112L, "sha-persist-fault");
+
+            // 1. First delivery fails during TryPersist -> must surface exception and release 10-minute dedup claim.
+            var evt1 = processor.DeserializeWebhookEvent(headers, payload);
+            if (useUnauthorizedAccess)
+            {
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await processor.ProcessWebhookAsync(headers, evt1));
+            }
+            else
+            {
+                await Assert.ThrowsAsync<IOException>(async () => await processor.ProcessWebhookAsync(headers, evt1));
+            }
+
+            Assert.Contains($"Failed to persist webhook delivery '{deliveryId}'", runtimeHealth.GetLastError().LastError, StringComparison.Ordinal);
+            Assert.Empty(github.LabelOperations);
+
+            // 2. Immediate manual Redeliver within the same timestamp/TTL must NOT be skipped as duplicate.
+            var evt2 = processor.DeserializeWebhookEvent(headers, payload);
+            await processor.ProcessWebhookAsync(headers, evt2);
+
+            var completedId = await completedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(deliveryId, completedId);
+            Assert.Contains($"add:{GitHubLabels.WorkflowReadyForReview}", github.LabelOperations);
+            Assert.False(realInbox.ContainsPending(deliveryId));
+
+            await dispatcher.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            if (Directory.Exists(inboxDir))
+            {
+                Directory.Delete(inboxDir, recursive: true);
+            }
+        }
+    }
+
     private sealed class TestFakeTimeProvider : TimeProvider
     {
         private DateTimeOffset _utcNow;

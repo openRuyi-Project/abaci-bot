@@ -179,7 +179,9 @@ public class RebuildImpactModuleTests
         dependencyService.MapAffectedCountToRebuildLabel(3).Returns(GitHubLabels.Rebuild1To10);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         var file = CreateFile("SPECS/testpkg/testpkg.spec");
         var context = CreateContext(new[] { file });
@@ -201,7 +203,9 @@ public class RebuildImpactModuleTests
         dependencyService.MapAffectedCountToRebuildLabel(1200).Returns(GitHubLabels.Rebuild1001To2500);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         var file = CreateFile("SPECS/glibc/glibc.spec");
         var context = CreateContext(new[] { file }, baseBranch: "main");
@@ -231,7 +235,9 @@ public class RebuildImpactModuleTests
         dependencyService.MapAffectedCountToRebuildLabel(1200).Returns(GitHubLabels.Rebuild1001To2500);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         var botUser = (Octokit.User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Octokit.User));
         typeof(Octokit.User).GetProperty(nameof(Octokit.User.Login))?.SetValue(botUser, "abaci-bot[bot]");
@@ -269,7 +275,9 @@ public class RebuildImpactModuleTests
         dependencyService.MapAffectedCountToRebuildLabel(1200).Returns(GitHubLabels.Rebuild1001To2500);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 55, Arg.Any<CancellationToken>())
             .Returns(Array.Empty<IssueComment>());
@@ -298,7 +306,9 @@ public class RebuildImpactModuleTests
         dependencyService.MapAffectedCountToRebuildLabel(1200).Returns(GitHubLabels.Rebuild1001To2500);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         var humanUser = (Octokit.User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Octokit.User));
         typeof(Octokit.User).GetProperty(nameof(Octokit.User.Login))?.SetValue(humanUser, "alice");
@@ -354,7 +364,7 @@ public class RebuildImpactModuleTests
     }
 
     [Fact]
-    public async Task ProcessAsync_WhenBotIdentityLookupFails_AcceptsBotMarkerOnlyAndRejectsLegacyHeading()
+    public async Task ProcessAsync_WhenBotIdentityLookupFails_FailsClosedAndDoesNotSuppressWithUnverifiedBotMarker()
     {
         var dependencyService = Substitute.For<IRpmDependencyService>();
         dependencyService.IsMetadataLoaded.Returns(true);
@@ -387,7 +397,7 @@ public class RebuildImpactModuleTests
 
         await module.ProcessAsync(contextLegacy, CancellationToken.None);
 
-        // Plain-text legacy heading without hidden marker must NOT suppress when own identity cannot be resolved.
+        // Plain-text legacy heading must NOT suppress when own identity cannot be resolved.
         Assert.Single(contextLegacy.PendingComments);
         Assert.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, contextLegacy.PendingComments[0].Body);
 
@@ -407,8 +417,50 @@ public class RebuildImpactModuleTests
 
         await module.ProcessAsync(contextMarker, CancellationToken.None);
 
-        // Explicit gate marker on a bot account still prevents duplicate comment spam during transient identity outages.
-        Assert.Empty(contextMarker.PendingComments);
+        // Fail closed: unverified third-party bot marker also does NOT suppress when own identity cannot be resolved.
+        Assert.Single(contextMarker.PendingComments);
+        Assert.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, contextMarker.PendingComments[0].Body);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_AppModeBareSlugPlainUserGateComment_DoesNotSuppressBotGateComment()
+    {
+        var dependencyService = Substitute.For<IRpmDependencyService>();
+        dependencyService.IsMetadataLoaded.Returns(true);
+        var largeSet = Enumerable.Range(1, 1200).Select(i => $"pkg-{i}").ToHashSet();
+        dependencyService.GetAffectedPackages("glibc", Arg.Any<int?>()).Returns(largeSet);
+        dependencyService.MapAffectedCountToRebuildLabel(1200).Returns(GitHubLabels.Rebuild1001To2500);
+
+        var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
+        var appIdentity = Substitute.For<IBotIdentityProvider>();
+        appIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-spoofapp");
+        appIdentity.IsPatMode.Returns(false);
+        var module = CreateModule(dependencyService, options, botIdentity: appIdentity);
+
+        var bareSlugUser = (Octokit.User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Octokit.User));
+        typeof(Octokit.User).GetProperty(nameof(Octokit.User.Login))?.SetValue(bareSlugUser, "abaci-spoofapp");
+        typeof(Octokit.User).GetProperty(nameof(Octokit.User.Type))?.SetValue(bareSlugUser, Octokit.AccountType.User);
+
+        var bareSlugComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(bareSlugComment, bareSlugUser);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(
+            bareSlugComment,
+            "## abaci-bot Review Notes\n\n" + GovernanceCommentFormatter.RebuildGateCommentMarker);
+
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 55, Arg.Any<CancellationToken>())
+            .Returns(new List<IssueComment> { bareSlugComment });
+
+        var file = CreateFile("SPECS/glibc/glibc.spec");
+        var context = CreateContext(
+            new[] { file },
+            baseBranch: "main",
+            existingLabels: new[] { GitHubLabels.WorkflowBlocked, GitHubLabels.Rebuild1001To2500 },
+            prAction: PullRequestAction.Synchronize);
+
+        await module.ProcessAsync(context, CancellationToken.None);
+
+        Assert.Single(context.PendingComments);
+        Assert.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, context.PendingComments[0].Body);
     }
 
     [Fact]
@@ -421,7 +473,9 @@ public class RebuildImpactModuleTests
         dependencyService.MapAffectedCountToRebuildLabel(1200).Returns(GitHubLabels.Rebuild1001To2500);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         var humanUser = (Octokit.User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Octokit.User));
         typeof(Octokit.User).GetProperty(nameof(Octokit.User.Login))?.SetValue(humanUser, "alice");
@@ -532,7 +586,7 @@ public class RebuildImpactModuleTests
     }
 
     [Fact]
-    public async Task ProcessAsync_DefaultAppModeWithDefaultPackageUpdateOptions_WhenIdentityLookupFails_UsesMarkerOnlyFallback()
+    public async Task ProcessAsync_DefaultAppModeWithDefaultPackageUpdateOptions_WhenIdentityLookupFails_FailsClosedWithoutMarkerFallback()
     {
         var dependencyService = Substitute.For<IRpmDependencyService>();
         dependencyService.IsMetadataLoaded.Returns(true);
@@ -574,8 +628,9 @@ public class RebuildImpactModuleTests
 
         await module.ProcessAsync(contextWithMarker, CancellationToken.None);
 
-        // Even with default BotLogin="aqua-rium", App mode ignores BotLogin and suppresses abaci-bot-test[bot]'s marker.
-        Assert.Empty(contextWithMarker.PendingComments);
+        // Fail closed when live identity lookup fails in App mode (even with default BotLogin="aqua-rium").
+        Assert.Single(contextWithMarker.PendingComments);
+        Assert.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, contextWithMarker.PendingComments[0].Body);
 
         var legacyOnlyComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
         typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(legacyOnlyComment, appBotUser);
@@ -605,7 +660,9 @@ public class RebuildImpactModuleTests
         dependencyService.MapAffectedCountToRebuildLabel(1500).Returns(GitHubLabels.Rebuild1001To2500);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         var file = CreateFile("SPECS/glibc/glibc.spec");
         var context = CreateContext(new[] { file }, baseBranch: "staging-24.09");
@@ -735,7 +792,9 @@ public class RebuildImpactModuleTests
         dependencyService.MapAffectedCountToRebuildLabel(1).Returns(GitHubLabels.Rebuild1To10);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         var file = CreateFile("SPECS/leafpkg/leafpkg.spec");
         var context = CreateContext(new[] { file }, baseBranch: "main", existingLabels: new[] { GitHubLabels.WorkflowBlocked, GitHubLabels.Rebuild1001To2500 });
@@ -785,7 +844,9 @@ public class RebuildImpactModuleTests
         dependencyService.MapAffectedCountToRebuildLabel(1).Returns(GitHubLabels.Rebuild1To10);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         // PR was blocked by a human maintainer without any rebuild tier label
         var file = CreateFile("SPECS/leafpkg/leafpkg.spec");
@@ -811,7 +872,9 @@ public class RebuildImpactModuleTests
             .Returns(GitHubLabels.Rebuild1To10);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         var file = CreateFile("SPECS/pkg/pkg.spec");
         var context = CreateContext(new[] { file }, baseBranch: "main");
@@ -830,7 +893,9 @@ public class RebuildImpactModuleTests
         dependencyService.IsMetadataLoaded.Returns(true);
 
         var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
-        var module = CreateModule(dependencyService, options);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
 
         // Case 1: PR previously carried Rebuild: 1001-2500 and Workflow: Blocked; all specs now removed
         var context1 = CreateContext(

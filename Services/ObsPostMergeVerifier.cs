@@ -103,6 +103,8 @@ public class ObsPostMergeVerifier
         var handledPackages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         IReadOnlySet<string>? ownBotLogins = null;
+        string? ownCommentBotLogin = null;
+        var ownCommentIsPatMode = false;
         if (mergedPrs.Count > 0)
         {
             _logger?.LogInformation("Evaluating {Count} merged bot PRs for OBS build synchronization", mergedPrs.Count);
@@ -110,6 +112,11 @@ public class ObsPostMergeVerifier
                 _botIdentity,
                 _options.BotLogin,
                 requireLiveWhenProviderPresent: true,
+                ct);
+            (ownCommentBotLogin, ownCommentIsPatMode) = await BotCommitOwnership.ResolveOwnBotCommentIdentityAsync(
+                _botIdentity,
+                (!string.IsNullOrWhiteSpace(_options.BotPat) || _botIdentity == null) ? _options.BotLogin : null,
+                !string.IsNullOrWhiteSpace(_options.BotPat),
                 ct);
         }
 
@@ -306,7 +313,10 @@ public class ObsPostMergeVerifier
                 try
                 {
                     var existingComments = await _gitHubService.GetIssueCommentsAsync(owner, repo, pr.Number, ct);
-                    existingComment = existingComments.FirstOrDefault(c => c.Body != null && c.Body.Contains("### OBS Build Verification"));
+                    existingComment = existingComments.FirstOrDefault(c =>
+                        c.Body != null &&
+                        c.Body.Contains("### OBS Build Verification") &&
+                        BotCommitOwnership.IsOwnBotComment(c, ownCommentBotLogin, ownCommentIsPatMode));
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -324,19 +334,24 @@ public class ObsPostMergeVerifier
                         continue;
                     }
 
-                    if (!_options.DryRun)
+                    if (_options.DryRun)
                     {
-                        _logger?.LogInformation("Updating OBS build verification comment on PR #{PrNumber} to status {Status}", pr.Number, buildResult.Code);
-                        try
-                        {
-                            await _gitHubService.UpdateCommentAsync(owner, repo, existingComment.Id, comment, ct);
-                        }
-                        catch (Exception ex) when (ex is not OperationCanceledException)
-                        {
-                            _logger?.LogDebug(ex, "Failed to update OBS build verification comment on PR #{PrNumber}", pr.Number);
-                        }
+                        continue;
                     }
-                    continue;
+
+                    _logger?.LogInformation("Updating OBS build verification comment on PR #{PrNumber} to status {Status}", pr.Number, buildResult.Code);
+                    try
+                    {
+                        await _gitHubService.UpdateCommentAsync(owner, repo, existingComment.Id, comment, ct);
+                        continue;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger?.LogWarning(
+                            ex,
+                            "Failed to update OBS build verification comment {CommentId} on PR #{PrNumber}; falling back to creating a replacement comment.",
+                            existingComment.Id, pr.Number);
+                    }
                 }
 
                 if (!_options.DryRun)

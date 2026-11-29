@@ -755,6 +755,14 @@ public class PullRequestPipeline
         CancellationToken cancellationToken,
         bool forceRefresh = false)
     {
+        if (string.IsNullOrWhiteSpace(botDisplayName))
+        {
+            _logger?.LogWarning(
+                "Consolidated comment deduplication skipped fail-closed on {Owner}/{Repo}#{PrNumber} because own bot identity could not be resolved.",
+                context.Owner, context.Repo, context.PrNumber);
+            return null;
+        }
+
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -766,13 +774,7 @@ public class PullRequestPipeline
                 return null;
             }
 
-            var normalizedBotDisplay = botDisplayName?.Trim();
-            var expectedBotLogin = !string.IsNullOrWhiteSpace(normalizedBotDisplay)
-                ? (normalizedBotDisplay.EndsWith("[bot]", StringComparison.OrdinalIgnoreCase)
-                    ? normalizedBotDisplay
-                    : $"{normalizedBotDisplay}[bot]")
-                : null;
-
+            var isPatMode = _botIdentity?.IsPatMode ?? false;
             for (int i = comments.Count - 1; i >= 0; i--)
             {
                 var comment = comments[i];
@@ -782,17 +784,7 @@ public class PullRequestPipeline
                     continue;
                 }
 
-                var login = comment.User?.Login;
-                var isBotAccount = comment.User?.Type == AccountType.Bot ||
-                                   (login != null && login.EndsWith("[bot]", StringComparison.OrdinalIgnoreCase));
-                if (!isBotAccount)
-                {
-                    continue;
-                }
-
-                if (expectedBotLogin == null ||
-                    string.Equals(login, expectedBotLogin, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(login, normalizedBotDisplay, StringComparison.OrdinalIgnoreCase))
+                if (BotCommitOwnership.IsOwnBotComment(comment, botDisplayName, isPatMode))
                 {
                     return comment;
                 }

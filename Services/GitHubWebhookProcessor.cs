@@ -496,8 +496,35 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
             if (_inboxStore != null && !isReplay && _currentRawDelivery.Value is var (rawHeaders, rawBody))
             {
                 var inboxKey = !string.IsNullOrWhiteSpace(deliveryId) ? deliveryId : effectiveDeliveryKey;
-                persistedEnvelope = BuildPersistedDelivery(inboxKey, rawHeaders, eventSummary, rawBody);
-                var persistOutcome = _inboxStore.TryPersist(persistedEnvelope);
+                WebhookInboxPersistResult persistOutcome;
+                try
+                {
+                    persistedEnvelope = BuildPersistedDelivery(inboxKey, rawHeaders, eventSummary, rawBody);
+                    persistOutcome = _inboxStore.TryPersist(persistedEnvelope);
+                }
+                catch (Exception ex)
+                {
+                    if (!string.IsNullOrWhiteSpace(deliveryId))
+                    {
+                        ReleaseDelivery(deliveryId);
+                    }
+
+                    if (ex is not OperationCanceledException)
+                    {
+                        _logger?.LogError(
+                            ex,
+                            "Failed to persist webhook delivery '{DeliveryId}' ({EventSummary}) to durable inbox; released deduplication claim so redeliveries can recover.",
+                            inboxKey,
+                            eventSummary);
+                        _runtimeHealth?.RecordError(
+                            nameof(GitHubWebhookProcessor),
+                            ex,
+                            $"Failed to persist webhook delivery '{inboxKey}' ({eventSummary}) to durable inbox");
+                    }
+
+                    throw;
+                }
+
                 if (persistOutcome == WebhookInboxPersistResult.Duplicate)
                 {
                     _logger?.LogInformation("Skipping duplicate GitHub webhook delivery '{DeliveryId}' already present in durable inbox.", inboxKey);
