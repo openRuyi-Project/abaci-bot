@@ -23,6 +23,7 @@ public partial class RebuildImpactModule : IPullRequestModule
     private readonly IRebuildVerificationOrchestrator _verificationOrchestrator;
     private readonly IBotIdentityProvider? _botIdentity;
     private readonly string? _configuredBotLogin;
+    private readonly bool _configuredPatMode;
     private readonly ILogger<RebuildImpactModule>? _logger;
 
     public string ModuleName => nameof(RebuildImpactModule);
@@ -59,7 +60,8 @@ public partial class RebuildImpactModule : IPullRequestModule
         _verificationOrchestrator = verificationOrchestrator ?? throw new ArgumentNullException(nameof(verificationOrchestrator));
         _botIdentity = botIdentity;
         var pkgOpts = packageUpdateOptions?.Value;
-        _configuredBotLogin = !string.IsNullOrWhiteSpace(pkgOpts?.BotPat) ? pkgOpts.BotLogin : null;
+        _configuredPatMode = !string.IsNullOrWhiteSpace(pkgOpts?.BotPat);
+        _configuredBotLogin = _configuredPatMode ? pkgOpts!.BotLogin : null;
         _logger = logger;
     }
 
@@ -248,11 +250,19 @@ public partial class RebuildImpactModule : IPullRequestModule
                 return false;
             }
 
-            var ownBotLogins = await BotCommitOwnership.ResolveOwnBotLoginsAsync(
+            var (resolvedLogin, isPatMode) = await BotCommitOwnership.ResolveOwnBotCommentIdentityAsync(
                 _botIdentity,
                 _configuredBotLogin,
-                requireLiveWhenProviderPresent: false,
+                _configuredPatMode,
                 cancellationToken);
+
+            if (string.IsNullOrWhiteSpace(resolvedLogin))
+            {
+                _logger?.LogDebug(
+                    "Unable to resolve own bot identity while inspecting rebuild gate comments on PR #{PrNumber}; failing closed without suppressing.",
+                    context.PrNumber);
+                return false;
+            }
 
             foreach (var comment in comments)
             {
@@ -262,22 +272,9 @@ public partial class RebuildImpactModule : IPullRequestModule
                 }
 
                 var body = comment.Body;
-                if (ownBotLogins.Count > 0)
-                {
-                    if (BotCommitOwnership.IsOwnBotLogin(comment.User?.Login, ownBotLogins) &&
-                        (body.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, StringComparison.Ordinal) ||
-                         IsLegacyRebuildGateHeading(body)))
-                    {
-                        return true;
-                    }
-
-                    continue;
-                }
-
-                // Fallback when neither live identity nor configured BotLogin is available: require explicit marker
-                // on a bot-typed account so legacy plain-text headings from unverified bots never suppress gate comments.
-                if (IsBotAccount(comment) &&
-                    body.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, StringComparison.Ordinal))
+                if (BotCommitOwnership.IsOwnBotComment(comment, resolvedLogin, isPatMode) &&
+                    (body.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, StringComparison.Ordinal) ||
+                     IsLegacyRebuildGateHeading(body)))
                 {
                     return true;
                 }
@@ -290,14 +287,6 @@ public partial class RebuildImpactModule : IPullRequestModule
             _logger?.LogDebug(ex, "Could not inspect existing rebuild gate comments on PR #{PrNumber}; posting explanatory comment to self-heal.", context.PrNumber);
             return false;
         }
-    }
-
-    private static bool IsBotAccount(IssueComment comment)
-    {
-        var author = comment.User;
-        return author?.Type == AccountType.Bot ||
-               (!string.IsNullOrEmpty(author?.Login) &&
-                author.Login.EndsWith("[bot]", StringComparison.OrdinalIgnoreCase));
     }
 
     private static bool IsLegacyRebuildGateHeading(string body) =>

@@ -2861,6 +2861,70 @@ public class GitHubServiceTests
         }
     }
 
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData(null, false)]
+    [InlineData("ghp_pat_token", true)]
+    public void IsPatMode_ReflectsPresenceOfBotPat(string? botPat, bool expectedPatMode)
+    {
+        var (pem, _) = GenerateRsaKeyPair();
+        var client = Substitute.For<IGitHubClient>();
+        var service = new GitHubService(123456, pem, 789012, botPat, client);
+
+        Assert.Equal(expectedPatMode, service.IsPatMode);
+    }
+
+    [Theory]
+    [InlineData("abaci-bot[bot]", AccountType.Bot, "abaci-bot", false, true)]
+    [InlineData("abaci-bot[bot]", AccountType.Bot, "abaci-bot[bot]", false, true)]
+    [InlineData("abaci-bot", AccountType.User, "abaci-bot", false, false)]
+    [InlineData("abaci-bot[bot]", AccountType.User, "abaci-bot", false, false)]
+    [InlineData("abaci-bot[bot]", null, "abaci-bot", false, false)]
+    [InlineData("other-bot[bot]", AccountType.Bot, "abaci-bot", false, false)]
+    [InlineData("abaci-pat", AccountType.User, "abaci-pat", true, true)]
+    [InlineData("abaci-pat", null, "abaci-pat", true, true)]
+    [InlineData("abaci-pat[bot]", AccountType.Bot, "abaci-pat", true, false)]
+    [InlineData("abaci-bot[bot]", AccountType.Bot, "", false, false)]
+    public void BotCommitOwnership_IsOwnBotComment_EnforcesStrictModeAndAccountType(
+        string? authorLogin,
+        AccountType? accountType,
+        string? resolvedBotLogin,
+        bool isPatMode,
+        bool expected)
+    {
+        var user = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(user, authorLogin);
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(user, accountType);
+
+        var comment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(comment, user);
+
+        Assert.Equal(expected, BotCommitOwnership.IsOwnBotComment(comment, resolvedBotLogin, isPatMode));
+    }
+
+    [Fact]
+    public async Task BotCommitOwnership_ResolveOwnBotCommentIdentityAsync_HandlesLiveFallbackAndFailure()
+    {
+        var appProvider = Substitute.For<IBotIdentityProvider>();
+        appProvider.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        appProvider.IsPatMode.Returns(false);
+        Assert.Equal(("abaci-bot", false), await BotCommitOwnership.ResolveOwnBotCommentIdentityAsync(appProvider, "ignored", false));
+
+        var patProvider = Substitute.For<IBotIdentityProvider>();
+        patProvider.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-pat");
+        patProvider.IsPatMode.Returns(true);
+        Assert.Equal(("abaci-pat", true), await BotCommitOwnership.ResolveOwnBotCommentIdentityAsync(patProvider, null, false));
+
+        var failingProvider = Substitute.For<IBotIdentityProvider>();
+        failingProvider.GetBotLoginAsync(Arg.Any<CancellationToken>())
+            .Returns<string>(_ => throw new HttpRequestException("Down"));
+        Assert.Equal(("fallback-pat", true), await BotCommitOwnership.ResolveOwnBotCommentIdentityAsync(failingProvider, "fallback-pat", configuredPatMode: true));
+        Assert.Equal((null, false), await BotCommitOwnership.ResolveOwnBotCommentIdentityAsync(failingProvider, null, configuredPatMode: false));
+
+        Assert.Equal(("aqua-rium", false), await BotCommitOwnership.ResolveOwnBotCommentIdentityAsync(null, "aqua-rium", configuredPatMode: false));
+    }
+
     private sealed class ControllableHttpMessageHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _handler;

@@ -4154,7 +4154,9 @@ public class PipelineAndModulesTests
                 return Task.CompletedTask;
             });
 
-        var pipeline = new PullRequestPipeline(new[] { module }, new LabelMutexEngine(), gitHub);
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var pipeline = new PullRequestPipeline(new[] { module }, new LabelMutexEngine(), gitHub, botIdentity: botIdentity);
 
         var ctx1 = CreateMockContext(gitHub, prNumber: 501, headSha: "sha-idempotent-1", mockRefresh: true);
         await pipeline.ExecuteAsync(ctx1, CancellationToken.None);
@@ -4265,10 +4267,13 @@ public class PipelineAndModulesTests
                 AdvisoryComment: "### Rebuild Impact Hold\nPlease hold",
                 TrackingUrl: null));
 
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
         var module = new RebuildImpactModule(
             depService,
             Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { Enabled = true, BlockThreshold = 1001 }),
-            verificationOrchestrator: orchestrator);
+            verificationOrchestrator: orchestrator,
+            botIdentity: botIdentity);
 
         var file = (PullRequestFile)RuntimeHelpers.GetUninitializedObject(typeof(PullRequestFile));
         typeof(PullRequestFile).GetProperty(nameof(PullRequestFile.FileName))?.SetValue(file, "SPECS/core/core.spec");

@@ -1960,6 +1960,8 @@ public class GitHubService : IGitHubService, IRepositoryPermissionService, IPack
         }
     }
 
+    public bool IsPatMode => !string.IsNullOrWhiteSpace(_botPat);
+
     public async Task<string> GetBotLoginAsync(CancellationToken cancellationToken = default)
     {
         if (!string.IsNullOrWhiteSpace(_cachedBotLogin))

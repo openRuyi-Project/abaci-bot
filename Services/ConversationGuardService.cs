@@ -314,6 +314,11 @@ public partial class ConversationGuardService : IConversationGuardService
         string? botLogin,
         CancellationToken cancellationToken)
     {
+        if (string.IsNullOrWhiteSpace(botLogin))
+        {
+            return null;
+        }
+
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -323,6 +328,7 @@ public partial class ConversationGuardService : IConversationGuardService
                 return null;
             }
 
+            var isPatMode = _botIdentity.IsPatMode;
             for (int i = comments.Count - 1; i >= 0; i--)
             {
                 var comment = comments[i];
@@ -331,25 +337,7 @@ public partial class ConversationGuardService : IConversationGuardService
                     continue;
                 }
 
-                var login = comment.User?.Login;
-                var isBotAccount = comment.User?.Type == AccountType.Bot ||
-                                   (login != null && login.EndsWith("[bot]", StringComparison.OrdinalIgnoreCase));
-                if (!isBotAccount)
-                {
-                    continue;
-                }
-
-                if (string.IsNullOrWhiteSpace(botLogin))
-                {
-                    return null;
-                }
-
-                var normalizedBotLogin = botLogin.Trim();
-                var expectedBotLogin = normalizedBotLogin.EndsWith("[bot]", StringComparison.OrdinalIgnoreCase)
-                    ? normalizedBotLogin
-                    : $"{normalizedBotLogin}[bot]";
-                if (string.Equals(login, normalizedBotLogin, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(login, expectedBotLogin, StringComparison.OrdinalIgnoreCase))
+                if (BotCommitOwnership.IsOwnBotComment(comment, botLogin, isPatMode))
                 {
                     return comment.Id;
                 }

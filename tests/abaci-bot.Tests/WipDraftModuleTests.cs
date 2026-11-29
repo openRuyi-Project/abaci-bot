@@ -757,4 +757,41 @@ public class WipDraftModuleTests
 
         Assert.False(WipDraftModule.TryParseTipKind(consolidatedWithOtherSection, out _));
     }
+
+    [Fact]
+    public async Task Reconcile_AppModeBareSlugPlainUserWipComment_IsIgnoredAndGenuineTipCreated()
+    {
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-spoofapp");
+        botIdentity.IsPatMode.Returns(false);
+
+        var formatter = new GovernanceCommentFormatter();
+        var validTipBody = formatter.FormatWipTip(
+            WipTipKind.Draft,
+            PrUrl,
+            "en",
+            Array.Empty<abaci_bot.Options.DocumentationLink>(),
+            "abaci-spoofapp");
+        Assert.True(WipDraftModule.TryParseTipKind(validTipBody, out _));
+
+        var module = CreateModule(botIdentity: botIdentity);
+        var spoofedUserTip = CreateBotComment(
+            901,
+            validTipBody,
+            login: "abaci-spoofapp",
+            accountType: AccountType.User);
+
+        var ctx = CreateContext(
+            "WIP: still in progress",
+            isDraft: false,
+            PullRequestAction.Opened,
+            existingComments: new[] { spoofedUserTip });
+
+        await module.ProcessAsync(ctx, CancellationToken.None);
+
+        var intent = Assert.Single(ctx.PendingNotices);
+        Assert.False(intent.Delete);
+        Assert.Null(intent.ExistingCommentId);
+        Assert.Contains(DraftMarker, intent.Body, StringComparison.Ordinal);
+    }
 }
