@@ -18,7 +18,6 @@ namespace abaci_bot.Modules;
 /// </summary>
 [ModuleDoc(
     Slug = "workflow-state",
-    Anchor = "shiny-new-pr-governance",
     DisplayName = "New PR Triage",
     Summary = "Tags newly opened PRs with `Status: New`; removes upon first human response.",
     Triggers = ["pull_request.opened", "pull_request_review.submitted", "pull_request_review_comment.created", "issue_comment.created"],
