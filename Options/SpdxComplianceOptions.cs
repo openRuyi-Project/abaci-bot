@@ -26,7 +26,7 @@ public class SpdxComplianceOptions
     [ConfigField(
         Description = "Periodic background update interval for SPDX data.",
         Unit = "hours",
-        Range = ">= 0",
+        Range = "0..8760",
         EmptyBehavior = "0 disables periodic refresh; the last loaded list remains in memory.")]
     public double AutoUpdateIntervalHours { get; set; } = 24;
 
@@ -40,7 +40,7 @@ public class SpdxComplianceOptions
         Description = "Maximum concurrency used for parallel spec evaluation.",
         Unit = "concurrent workers",
         Range = ">= 1",
-        EmptyBehavior = "higher values use more CPU; values < 1 restrict parallelism to 1.")]
+        EmptyBehavior = "values < 1 fail startup validation.")]
     public int MaxDegreeOfParallelism { get; set; } = 8;
 
     [ConfigField(

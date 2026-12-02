@@ -227,17 +227,17 @@
     // Default: []
     "ExcludedRepositories": [],
 
-    // Inactive days before an issue or PR is marked with Status: Stale (only used when Enabled=true and DryRun=false).
+    // Inactive days before an issue or PR is marked with Status: Stale (also used in dry-run candidate previews).
     // Unit: days.
-    // Range: > 0.
-    // Empty/0/null: values <= 0 are rejected by startup validation.
+    // Range: 1..3650.
+    // Empty/0/null: values outside 1..3650 are rejected by startup validation.
     // Default: 30
     "StaleDays": 30,
 
     // Grace period in days after Status: Stale before automatic closure (anchored by the stale comment).
     // Unit: days.
-    // Range: > 0.
-    // Empty/0/null: values <= 0 are rejected by startup validation.
+    // Range: 1..3650.
+    // Empty/0/null: values outside 1..3650 are rejected by startup validation.
     // Default: 7
     "CloseDays": 7,
 
@@ -267,8 +267,8 @@
 
     // Execution interval controlling how often an enabled worker starts a new sweep.
     // Unit: hours.
-    // Range: > 0.
-    // Empty/0/null: values <= 0 are rejected by startup validation.
+    // Range: 1..8760.
+    // Empty/0/null: values outside 1..8760 are rejected by startup validation.
     // Default: 24
     "CheckIntervalHours": 24,
 
@@ -320,7 +320,7 @@
   // =========================================================================
   // SpdxCompliance -- SPDX license compliance
   // Defaults source: Options/SpdxComplianceOptions.cs
-  // Bounds checked by: Options/DocumentationLink.cs
+  // Bounds checked by: Options/SpdxComplianceOptionsValidator.cs
   // =========================================================================
   "SpdxCompliance": {
     // Enables or disables the SPDX license compliance scanning module.
@@ -343,7 +343,7 @@
 
     // Periodic background update interval for SPDX data.
     // Unit: hours.
-    // Range: >= 0.
+    // Range: 0..8760.
     // Empty/0/null: 0 disables periodic refresh; the last loaded list remains in memory.
     // Default: 24
     "AutoUpdateIntervalHours": 24,
@@ -357,7 +357,7 @@
     // Maximum concurrency used for parallel spec evaluation.
     // Unit: concurrent workers.
     // Range: >= 1.
-    // Empty/0/null: higher values use more CPU; values < 1 restrict parallelism to 1.
+    // Empty/0/null: values < 1 fail startup validation.
     // Default: 8
     "MaxDegreeOfParallelism": 8,
 
@@ -375,7 +375,7 @@
   // =========================================================================
   // CveSecurity -- CVE detection and lifecycle
   // Defaults source: Options/CveSecurityOptions.cs
-  // Bounds checked by: Options/DocumentationLink.cs
+  // Bounds checked by: Options/CveSecurityOptionsValidator.cs
   // =========================================================================
   "CveSecurity": {
     // Enables or disables the CVE security vulnerability tracking module.
@@ -405,21 +405,21 @@
 
     // In-memory cache duration for confirmed CVE lookup results.
     // Unit: hours.
-    // Range: >= 0.
+    // Range: 0..8760.
     // Empty/0/null: 0 disables caching of resolved CVE records (higher API usage).
     // Default: 12
     "CacheExpirationHours": 12,
 
     // In-memory cache duration for unknown/unindexed CVE records before re-querying.
     // Unit: hours.
-    // Range: >= 0.
+    // Range: 0..8760.
     // Empty/0/null: 0 prevents caching of unknown/unindexed CVEs.
     // Default: 1
     "UnknownCacheExpirationHours": 1,
 
     // HTTP request timeout applied to each OSV/NVD request.
     // Unit: seconds.
-    // Range: > 0.
+    // Range: 0.1..300.
     // Default: 15
     "RequestTimeoutSeconds": 15,
 
@@ -458,7 +458,7 @@
     // Default: null
     "LocalCachePath": null,
 
-    // Polling interval for refreshing repository repodata (values below 0.1 are clamped to 0.1).
+    // Polling interval for refreshing repository repodata (must be finite and <= 8760; values below 0.1 are clamped to 0.1).
     // Unit: hours.
     // Range: > 0.
     // Default: 6
@@ -482,8 +482,8 @@
     // Default: 1001
     "BlockThreshold": 1001,
 
-    // Target release branch stream subject to rebuild impact merge blocking.
-    // Allowed values: "Rolling" or "LTS".
+    // Target release branch subject to rebuild impact merge blocking.
+    // Format: branch name, matched case-insensitively against the pull request base branch.
     // Empty/0/null: falls back to "Rolling" when omitted.
     // Default: "Rolling"
     "TargetBranchToBlock": "Rolling",
@@ -614,7 +614,7 @@
 
     // Target repository managed by automated package update sweeps.
     // Format: "owner/repo".
-    // Empty/0/null: sweeps are skipped.
+    // Empty/0/null: empty or non-"owner/repo" values fail startup validation.
     // Default: "openRuyi-Project/openRuyi"
     "TargetRepository": "openRuyi-Project/openRuyi",
 
@@ -634,13 +634,13 @@
 
     // Branch name prefix applied to automated package update branches.
     // Format: branch name prefix.
-    // Empty/0/null: branches are created without a prefix (not recommended).
+    // Empty/0/null: falls back to "autoupdate/".
     // Default: "autoupdate/"
     "BranchPrefix": "autoupdate/",
 
     // Interval between automated package update sweeps.
     // Unit: hours.
-    // Range: >= 1.
+    // Range: 1..8760.
     // Default: 12
     "CheckIntervalHours": 12,
 
@@ -660,7 +660,7 @@
 
       // Maximum age before Lookout candidate observations are treated as stale.
       // Unit: hours.
-      // Range: > 0.
+      // Range: 1..8760.
       // Default: 48
       "StaleThresholdHours": 48,
 
@@ -715,13 +715,13 @@
 
       // OBS repository name (not an architecture).
       // Format: OBS repository name.
-      // Empty/0/null: defaults to riscv64 when left unchanged.
+      // Empty/0/null: empty string matches any repository in _result and uses the matched value for freshness checks; if still empty, freshness returns null (treated as unverified).
       // Default: "riscv64"
       "TargetRepository": "riscv64",
 
       // Target OBS build architecture filter.
       // Format: architecture identifier (e.g. riscv64, x86_64).
-      // Empty/0/null: falls back to standard package architecture filtering.
+      // Empty/0/null: empty string matches any architecture in _result and uses the matched value for freshness checks; if still empty, freshness returns null (treated as unverified).
       // Default: "riscv64"
       "TargetArch": "riscv64",
 
@@ -750,7 +750,7 @@
     // Default: 5
     "MaxCandidatesPerSweep": 5,
 
-    // Maximum open automated update pull requests allowed concurrently.
+    // Maximum open automated update pull requests allowed concurrently (security advisories may use up to +5 additional slots).
     // Unit: pull requests.
     // Range: >= 1.
     // Default: 5
@@ -764,7 +764,7 @@
 
     // Minimum stabilization age an upstream release must reach before PR submission (security advisories bypass this delay).
     // Unit: hours.
-    // Range: >= 0.
+    // Range: 0..8760.
     // Empty/0/null: 0 disables the stabilization window so candidates are submitted immediately.
     // Default: 72
     "CooldownHours": 72,
@@ -781,9 +781,9 @@
     // Default: true
     "IssueOnGivingUp": true,
 
-    // Shared recovery horizon controlling CI give-up cooldown, failure decay, and fallback OBS cooldown (0 or <= 0 fails validation).
+    // Shared recovery horizon controlling CI give-up cooldown, failure decay, and fallback OBS cooldown (values outside 1..3650 fail startup validation).
     // Unit: days.
-    // Range: >= 1.
+    // Range: 1..3650.
     // Default: 30
     "GiveUpIssueCooldownDays": 30,
 
@@ -845,13 +845,13 @@
 
     // Target repository scanned for CVE exposure across RPM specs.
     // Format: "owner/repo".
-    // Empty/0/null: scans and issue filing are skipped.
+    // Empty/0/null: empty or non-"owner/repo" values fail startup validation.
     // Default: "openRuyi-Project/openRuyi"
     "TargetRepository": "openRuyi-Project/openRuyi",
 
     // Interval between proactive CVE watch sweeps.
     // Unit: hours.
-    // Range: >= 1.
+    // Range: 1..8760.
     // Default: 24
     "CheckIntervalHours": 24,
 
@@ -902,7 +902,7 @@
 
     // Duration before cached proactive CVE query results expire.
     // Unit: hours.
-    // Range: >= 1.
+    // Range: 1..8760.
     // Default: 168
     "CacheExpirationHours": 168,
 
@@ -1047,13 +1047,13 @@
   "BotState": {
     // Absolute local directory path for persisting bot-state.json and default lookout-first-seen.json (relative paths fail startup validation).
     // Format: absolute local directory path.
-    // Empty/0/null: resolves LocalApplicationData -> XDG_DATA_HOME -> $HOME/.local/share/abaci-bot -> temp directory (with warning).
+    // Empty/0/null: resolves LocalApplicationData/abaci-bot -> $XDG_DATA_HOME/abaci-bot -> $HOME/.local/share/abaci-bot (skipped when HOME="/") -> <temp>/abaci-bot-state (with warning).
     // Default: ""
     "StateDirectory": "",
 
     // Retention period for user language preferences before inactive entries are pruned.
     // Unit: days.
-    // Range: >= 1.
+    // Range: 1..3650.
     // Default: 180
     "LocaleRetentionDays": 180,
 
@@ -1074,7 +1074,7 @@
     // Per-repository default locales applied when a user has no personal preference.
     // Key format: "owner/repo".
     // Value format: "en", "zh", or "en-*" / "zh-*" locale tag.
-    // Empty/0/null: repositories fall back to DefaultLocale when a user has no personal preference.
+    // Empty/0/null: repositories fall back to DefaultLocale.
     // Example: {"openRuyi-Project/openRuyi": "zh"}
     // Default: {}
     "RepositoryDefaultLocales": {},

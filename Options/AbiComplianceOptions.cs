@@ -52,25 +52,29 @@ public class AbiComplianceOptions
     [ConfigField(
         Description = "Working directory used for temporary RPM extraction during ABI comparison.",
         Format = "directory path",
-        EmptyBehavior = "null uses the system temporary directory.")]
+        EmptyBehavior = "null uses the system temporary directory.",
+        Advanced = true)]
     public string? TempExtractionDirectory { get; set; }
 
     [ConfigField(
         Description = "Process timeout applied to a single abipkgdiff invocation.",
         Unit = "seconds",
-        Range = "> 0")]
+        Range = "> 0",
+        Advanced = true)]
     public int TimeoutSeconds { get; set; } = 300;
 
     [ConfigField(
         Description = "Maximum uncompressed payload processed by the managed engine (exceeding it fails the check instead of exhausting memory).",
         Unit = "bytes",
-        Range = "> 0")]
+        Range = "> 0",
+        Advanced = true)]
     public long MaxTotalPayloadBytes { get; set; } = 1024L * 1024 * 1024;
 
     [ConfigField(
         Description = "Module-specific documentation links appended to the consolidated PR review footer when AbiCompliance posts an ABI breaking-change or unverified notice.",
         Format = "JSON array of up to 5 objects { \"Title\": \"...\", \"TitleZh\": \"...\" (optional), \"Url\": \"https://...\" }",
         EmptyBehavior = "no ABI-specific documentation links are appended.",
-        Example = "[{ \"Title\": \"ABI Compatibility Guide\", \"TitleZh\": \"ABI 兼容性指南\", \"Url\": \"https://openruyi.org/docs/abi\" }]")]
+        Example = "[{ \"Title\": \"ABI Compatibility Guide\", \"TitleZh\": \"ABI 兼容性指南\", \"Url\": \"https://openruyi.org/docs/abi\" }]",
+        Advanced = true)]
     public List<DocumentationLink> DocumentationLinks { get; set; } = new();
 }

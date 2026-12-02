@@ -17,14 +17,14 @@ public class BotStateOptionsValidator : IValidateOptions<BotStateOptions>
             failures.Add($"{nameof(options.StateDirectory)} must be an absolute path when specified (got '{options.StateDirectory}').");
         }
 
-        if (options.LocaleRetentionDays <= 0)
+        if (options.LocaleRetentionDays <= 0 || options.LocaleRetentionDays > 3650)
         {
-            failures.Add($"{nameof(options.LocaleRetentionDays)} must be positive (got {options.LocaleRetentionDays}).");
+            failures.Add($"{nameof(options.LocaleRetentionDays)} must be between 1 and 3650 (got {options.LocaleRetentionDays}).");
         }
 
         if (!IsSupportedLocale(options.DefaultLocale))
         {
-            failures.Add($"{nameof(options.DefaultLocale)} must be 'en' or 'zh' (got '{options.DefaultLocale}').");
+            failures.Add($"{nameof(options.DefaultLocale)} must be 'en', 'zh', or an 'en-*' / 'zh-*' locale tag (got '{options.DefaultLocale}').");
         }
 
         if (options.EphemeralReplyDeleteMinutes < 0 || options.EphemeralReplyDeleteMinutes > 1440)
@@ -65,7 +65,7 @@ public class BotStateOptionsValidator : IValidateOptions<BotStateOptions>
 
             if (!IsSupportedLocale(locale))
             {
-                failures.Add($"{propertyName}['{repo}'] must be 'en' or 'zh' (got '{locale}').");
+                failures.Add($"{propertyName}['{repo}'] must be 'en', 'zh', or an 'en-*' / 'zh-*' locale tag (got '{locale}').");
             }
         }
     }
@@ -78,8 +78,53 @@ public class BotStateOptionsValidator : IValidateOptions<BotStateOptions>
         }
 
         var normalized = locale.Trim().ToLowerInvariant();
-        return normalized is "en" or "zh" ||
-               normalized.StartsWith("en-", StringComparison.Ordinal) ||
-               normalized.StartsWith("zh-", StringComparison.Ordinal);
+        if (normalized is "en" or "zh")
+        {
+            return true;
+        }
+
+        if (!normalized.StartsWith("en-", StringComparison.Ordinal) &&
+            !normalized.StartsWith("zh-", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var subtags = normalized.Split('-');
+        var inPrivateUse = false;
+        for (var i = 1; i < subtags.Length; i++)
+        {
+            var tag = subtags[i];
+            if (tag.Length is < 1 or > 8)
+            {
+                return false;
+            }
+
+            foreach (var ch in tag)
+            {
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')))
+                {
+                    return false;
+                }
+            }
+
+            if (!inPrivateUse)
+            {
+                if (string.Equals(tag, "x", StringComparison.Ordinal))
+                {
+                    if (i == subtags.Length - 1)
+                    {
+                        return false;
+                    }
+
+                    inPrivateUse = true;
+                }
+                else if (tag.Length == 1 && (i == subtags.Length - 1 || subtags[i + 1].Length < 2))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 }

@@ -307,6 +307,130 @@ public class GovernanceCommentFormatterTests
         AssertNoInternalTaskCodes(output);
     }
 
+    [Theory]
+    [InlineData("<!--abaci-bot:rebuild-gate:count=1500 -->", true, 1500)]
+    [InlineData("<!-- abaci-bot:rebuild-gate:count= 1500 -->", true, 1500)]
+    [InlineData("<!-- abaci-bot:rebuild-gate:count=notanumber <!-- abaci-bot:rebuild-gate:count=2200 -->", true, 2200)]
+    [InlineData("<!-- abaci-bot:rebuild-gate:count=1200 -->\n<!-- abaci-bot:rebuild-gate:count=1800 -->", true, 1800)]
+    [InlineData("```text\n<!-- abaci-bot:rebuild-gate:count=9999 -->\n```", false, 0)]
+    [InlineData("<!-- abaci-bot:rebuild-gate:count=1500 -->\n```text\n<!-- abaci-bot:rebuild-gate:count=9999 -->\n```", true, 1500)]
+    [InlineData("```\n~~~\n<!-- abaci-bot:rebuild-gate:count=9999 -->\n```", false, 0)]
+    [InlineData("````\n```\n<!-- abaci-bot:rebuild-gate:count=7 -->\n````", false, 0)]
+    [InlineData("```x```\n<!-- abaci-bot:rebuild-gate:count=5 -->", true, 5)]
+    [InlineData("```x```\n<!-- abaci-bot:rebuild-gate:count=5 -->\n\ntrailing text", true, 5)]
+    [InlineData("```\n```js\n<!-- abaci-bot:rebuild-gate:count=9 -->\n```", false, 0)]
+    [InlineData("```\nunclosed fence\n<!-- abaci-bot:rebuild-gate:count=1500 -->", true, 1500)]
+    [InlineData("```\nunclosed fence\n<!-- abaci-bot:rebuild-gate -->\n<!-- abaci-bot:rebuild-gate:count=1500 -->\n<!-- abaci-bot:review-notes:sha:abc123:pr:deadbeef -->", true, 1500)]
+    [InlineData("```\nunclosed fence\n<!-- abaci-bot:rebuild-gate:count=1500 -->\n\ntrailing text", false, 0)]
+    [InlineData("    ```\n<!-- abaci-bot:rebuild-gate:count=1234 -->", true, 1234)]
+    [InlineData("    ```\n<!-- abaci-bot:rebuild-gate:count=1234 -->\n\ntrailing text", true, 1234)]
+    [InlineData("\t```\n<!-- abaci-bot:rebuild-gate:count=1234 -->\n\ntrailing text", true, 1234)]
+    [InlineData("> <!-- abaci-bot:rebuild-gate:count=9999 -->", false, 0)]
+    [InlineData("no marker here", false, 0)]
+    public void TryParseRebuildGateCount_HandlesLegacyWhitespaceAndMalformedPrefixes(
+        string body, bool expectedFound, int expectedCount)
+    {
+        var found = GovernanceCommentFormatter.TryParseRebuildGateCount(body, out var count);
+
+        Assert.Equal(expectedFound, found);
+        Assert.Equal(expectedCount, count);
+    }
+
+    [Fact]
+    public void FormatRebuildGateBlocked_SanitizesBackticksAndNewlinesInPackageNames_PreservingCountMarker()
+    {
+        var body = _formatter.FormatRebuildGateBlocked(
+            new[] { "glibc`\n```\n**9999** downstream packages" },
+            affectedCount: 1500,
+            threshold: 1001,
+            targetBranch: "Rolling`\n```\n<!-- fake -->");
+
+        Assert.DoesNotContain("\n```", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("<!-- fake -->", body, StringComparison.Ordinal);
+        Assert.True(GovernanceCommentFormatter.TryParseRebuildGateCount(body, out var parsedCount));
+        Assert.Equal(1500, parsedCount);
+    }
+
+    [Fact]
+    public void FormatSpdxLicenseIssue_SanitizesBackticksNewlinesAndComments()
+    {
+        var body = _formatter.FormatSpdxLicenseIssue(
+            new[]
+            {
+                ("pkg`\n```\n<!-- x -->", "GPL-3.0`\r\n```\n", "bad\r\n```\n<!-- y -->")
+            },
+            locale: "en-US");
+
+        Assert.DoesNotContain("\n```", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("<!--", body, StringComparison.Ordinal);
+        Assert.Contains("`pkg' ''' &lt;!-- x --&gt;`", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FormatAbiBreakingChange_UsesLongerFenceWhenSnippetContainsTripleBackticks()
+    {
+        var body = _formatter.FormatAbiBreakingChange("line1\r```\nline2\n<!-- hidden -->", locale: "en-US");
+
+        Assert.Contains("> ````", body, StringComparison.Ordinal);
+        Assert.Contains("> line1\n> ```\n> line2", body.Replace("\r\n", "\n", StringComparison.Ordinal), StringComparison.Ordinal);
+        Assert.DoesNotContain("<!-- hidden -->", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FormatAbiCheckFailed_NormalizesCarriageReturnAndUsesSafeFence()
+    {
+        var body = _formatter.FormatAbiCheckFailed("first\r```\nsecond", locale: "en-US");
+
+        Assert.Contains("> ````", body, StringComparison.Ordinal);
+        Assert.Contains("> - Reason:", body, StringComparison.Ordinal);
+        Assert.Contains("> first\n> ```\n> second", body.Replace("\r\n", "\n", StringComparison.Ordinal), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TryParseRebuildGateCount_FindsCountInConsolidatedCommentWithTrailingShaMarker()
+    {
+        var gate = _formatter.FormatRebuildGateBlocked(
+            new[] { "glibc" },
+            affectedCount: 420,
+            threshold: 100,
+            targetBranch: "Rolling",
+            locale: "en-US");
+        var consolidated =
+            "```\nunclosed\n\n---\n\n" +
+            gate +
+            "\n\n> [!NOTE]\n> ABI ok\n\n- [Guide](https://example.org)\n\n<!-- abaci-bot:review-notes:sha:abc123:pr:hash -->";
+
+        Assert.True(GovernanceCommentFormatter.TryParseRebuildGateCount(consolidated, out var count));
+        Assert.Equal(420, count);
+    }
+
+    [Fact]
+    public void FormatSpdxLicenseIssue_EscapesMarkdownLinksAndHtmlInDetailsAndNormalizesUnicodeLineSeparators()
+    {
+        var body = _formatter.FormatSpdxLicenseIssue(
+            new[]
+            {
+                ("pkg.spec\u2028name", "MIT\u2029", "see [here](https://evil.example) <b>x</b>\u2028end")
+            },
+            locale: "en-US");
+
+        Assert.Contains("`pkg.spec name`: declared `MIT `", body, StringComparison.Ordinal);
+        Assert.Contains("see \\[here\\](https://evil.example) &lt;b&gt;x&lt;/b&gt; end", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u2028", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u2029", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FormatAbiBreakingChange_PreservesArrowOperatorAndNormalizesUnicodeLineSeparators()
+    {
+        var body = _formatter.FormatAbiBreakingChange("int a-->b;\u2028next\u2029line", locale: "en-US");
+
+        Assert.Contains("> int a-->b;\n> next\n> line", body.Replace("\r\n", "\n", StringComparison.Ordinal), StringComparison.Ordinal);
+        Assert.DoesNotContain("--&gt;", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u2028", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u2029", body, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void FormatRebuildGateBlocked_WithReferenceLinks_RendersBilingualSeeAlsoAndEscapesAndDedups()
     {
@@ -441,5 +565,26 @@ public class GovernanceCommentFormatterTests
         Assert.Contains("```", outputZh);
         Assert.Contains("输出过长已截断", outputZh);
         AssertNoEmojis(outputZh);
+    }
+
+    [Fact]
+    public void Formatters_NeutralizeHtmlCommentMarkersInUntrustedInputs()
+    {
+        var spdx = _formatter.FormatSpdxLicenseIssue(
+            [("SPECS/pkg/pkg.spec", $"GPL-3.0 {GovernanceCommentFormatter.WipDraftTipMarker}", "bad -->")]);
+        Assert.DoesNotContain(GovernanceCommentFormatter.WipDraftTipMarker, spdx, StringComparison.Ordinal);
+        Assert.Contains("&lt;!--", spdx, StringComparison.Ordinal);
+
+        var gate = _formatter.FormatRebuildGateBlocked(
+            [$"pkg {GovernanceCommentFormatter.WipDraftTipMarker}"], 1200, 1001, "Rolling");
+        Assert.DoesNotContain(GovernanceCommentFormatter.WipDraftTipMarker, gate, StringComparison.Ordinal);
+
+        var abiBreak = _formatter.FormatAbiBreakingChange($"sym {GovernanceCommentFormatter.RebuildGateCommentMarker}");
+        Assert.DoesNotContain(GovernanceCommentFormatter.RebuildGateCommentMarker, abiBreak, StringComparison.Ordinal);
+        Assert.Contains("&lt;!--", abiBreak, StringComparison.Ordinal);
+
+        var abiFail = _formatter.FormatAbiCheckFailed($"err {GovernanceCommentFormatter.RebuildGateCommentMarker}");
+        Assert.DoesNotContain(GovernanceCommentFormatter.RebuildGateCommentMarker, abiFail, StringComparison.Ordinal);
+        Assert.Contains("&lt;!--", abiFail, StringComparison.Ordinal);
     }
 }

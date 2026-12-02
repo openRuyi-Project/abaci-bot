@@ -14,6 +14,16 @@ namespace abaci_bot.Modules;
 /// Governance module measuring downstream RPM rebuild impact scale using repository dependency DAGs.
 /// Assigns Rebuild:* tier labels and enforces gating by applying Workflow: Blocked when impact >= 1001 on Rolling branch.
 /// </summary>
+[ModuleDoc(
+    Slug = "rebuild-impact",
+    DisplayName = "Rebuild Impact",
+    Summary = "Computes transitive reverse build dependencies via RPM repodata; gates heavy PRs.",
+    OptionsSection = "RebuildImpact",
+    AdvancedDocPath = "../advanced/obs-verification.md",
+    Triggers = ["pull_request.opened", "pull_request.synchronize", "pull_request.reopened", "pull_request.ready_for_review", "pull_request.edited"],
+    Writes = ["labels", "comments"],
+    Permissions = ["Issues: read & write", "Pull requests: read"],
+    DisplayOrder = 120)]
 public partial class RebuildImpactModule : IPullRequestModule
 {
     internal const string RebuildGateCommentConfirmedOnRemoteItemKey = "RebuildImpact:GateCommentConfirmedOnRemote";
@@ -29,8 +39,8 @@ public partial class RebuildImpactModule : IPullRequestModule
     public string ModuleName => nameof(RebuildImpactModule);
     public int Priority => 80;
 
-    public IReadOnlyCollection<string> ManagedLabels => new[]
-    {
+    internal static readonly IReadOnlyCollection<string> RebuildTierLabels =
+    [
         GitHubLabels.Rebuild0,
         GitHubLabels.Rebuild1To10,
         GitHubLabels.Rebuild11To100,
@@ -39,13 +49,22 @@ public partial class RebuildImpactModule : IPullRequestModule
         GitHubLabels.Rebuild1001To2500,
         GitHubLabels.Rebuild2501To5000,
         GitHubLabels.Rebuild5001Plus
-    };
+    ];
+
+    public IReadOnlyCollection<string> ManagedLabels =>
+    [
+        .. RebuildTierLabels,
+        GitHubLabels.WorkflowBlocked
+    ];
 
     [GeneratedRegex(@"(?:^|[/\\])SPECS[/\\]([^/\\]+)[/\\]", RegexOptions.IgnoreCase)]
     private static partial Regex PackageSpecDirRegex();
 
     [GeneratedRegex(@"([^/\\]+)\.spec$", RegexOptions.IgnoreCase)]
     private static partial Regex SpecFileRegex();
+
+    [GeneratedRegex(@"\*\*(\d+)\*\*\s*(?:downstream packages|个软件包)", RegexOptions.CultureInvariant)]
+    private static partial Regex RebuildGateAffectedCountRegex();
 
     public RebuildImpactModule(
         IRpmDependencyService dependencyService,
@@ -88,15 +107,8 @@ public partial class RebuildImpactModule : IPullRequestModule
 
         if (specFiles.Count == 0)
         {
-            context.ReconcileLabels(ManagedLabels, _ => false);
-
-            // Safe unblocking: only remove Workflow: Blocked if this PR previously had a blocking rebuild tier
-            var hadBlockingRebuild = context.ExistingLabels.Any(l => IsBlockingRebuildLabel(l, _options.BlockThreshold));
-
-            if (hadBlockingRebuild && context.ExistingLabels.Contains(GitHubLabels.WorkflowBlocked))
-            {
-                context.LabelsToRemove.Add(GitHubLabels.WorkflowBlocked);
-            }
+            context.ReconcileLabels(RebuildTierLabels, _ => false);
+            RemoveRebuildBlockIfPresent(context);
             return;
         }
 
@@ -121,15 +133,8 @@ public partial class RebuildImpactModule : IPullRequestModule
         if (changedPackages.Count == 0)
         {
             // All spec files have been removed
-            context.ReconcileLabels(ManagedLabels, _ => false);
-
-            // Safe unblocking: only remove Workflow: Blocked if this PR previously had a blocking rebuild tier
-            var hadBlockingRebuild = context.ExistingLabels.Any(l => IsBlockingRebuildLabel(l, _options.BlockThreshold));
-
-            if (hadBlockingRebuild && context.ExistingLabels.Contains(GitHubLabels.WorkflowBlocked))
-            {
-                context.LabelsToRemove.Add(GitHubLabels.WorkflowBlocked);
-            }
+            context.ReconcileLabels(RebuildTierLabels, _ => false);
+            RemoveRebuildBlockIfPresent(context);
             return;
         }
 
@@ -154,14 +159,14 @@ public partial class RebuildImpactModule : IPullRequestModule
 
         var totalCount = totalAffected.Count;
         var rebuildLabel = _dependencyService.MapAffectedCountToRebuildLabel(totalCount);
-        context.ReconcileLabels(ManagedLabels, rebuildLabel);
+        context.ReconcileLabels(RebuildTierLabels, rebuildLabel);
 
         _logger?.LogInformation(
             "Rebuild impact for PR #{PrNumber}: {PackageCount} packages modified, {AffectedCount} downstream packages affected. Assigned: {Label}",
             context.PrNumber, changedPackages.Count, totalCount, rebuildLabel);
 
         // Admission gate evaluation: Block if >= BlockThreshold and target branch is configured target
-        var targetBranch = _options.TargetBranchToBlock ?? "Rolling";
+        var targetBranch = string.IsNullOrWhiteSpace(_options.TargetBranchToBlock) ? "Rolling" : _options.TargetBranchToBlock;
         var isRollingTarget = context.LabelsToAdd.Contains(GitHubLabels.TargetRolling) ||
                               context.ExistingLabels.Contains(GitHubLabels.TargetRolling) ||
                               string.Equals(context.BaseBranch, targetBranch, StringComparison.OrdinalIgnoreCase) ||
@@ -190,7 +195,7 @@ public partial class RebuildImpactModule : IPullRequestModule
 
                 var hasExistingGateComment =
                     outcome.State == RebuildVerificationState.ManualVerificationRequired &&
-                    await HasExistingRebuildGateCommentAsync(context, cancellationToken);
+                    await HasExistingRebuildGateCommentAsync(context, totalCount, cancellationToken);
                 if (hasExistingGateComment)
                 {
                     context.Items[RebuildGateCommentConfirmedOnRemoteItemKey] = true;
@@ -204,7 +209,8 @@ public partial class RebuildImpactModule : IPullRequestModule
                     context.AddPendingComment(
                         outcome.AdvisoryComment,
                         includeGeneralDocs: true,
-                        documentationLinks: _options.DocumentationLinks);
+                        documentationLinks: _options.DocumentationLinks,
+                        isRebuildGate: true);
                 }
 
                 _logger?.LogWarning(
@@ -237,10 +243,17 @@ public partial class RebuildImpactModule : IPullRequestModule
         if (hadRebuildBlock && context.ExistingLabels.Contains(GitHubLabels.WorkflowBlocked))
         {
             context.LabelsToRemove.Add(GitHubLabels.WorkflowBlocked);
+
+            if (!context.IsTerminal && !context.ExistingLabels.Contains(GitHubLabels.WorkflowInReview))
+            {
+                context.LabelsToAdd.Add(context.IsDraft || WipTitleHelper.IsWip(context.Title)
+                    ? GitHubLabels.WorkflowInDev
+                    : GitHubLabels.WorkflowReadyForReview);
+            }
         }
     }
 
-    private async Task<bool> HasExistingRebuildGateCommentAsync(PullRequestContext context, CancellationToken cancellationToken)
+    private async Task<bool> HasExistingRebuildGateCommentAsync(PullRequestContext context, int currentAffectedCount, CancellationToken cancellationToken)
     {
         try
         {
@@ -264,8 +277,9 @@ public partial class RebuildImpactModule : IPullRequestModule
                 return false;
             }
 
-            foreach (var comment in comments)
+            for (int i = comments.Count - 1; i >= 0; i--)
             {
+                var comment = comments[i];
                 if (comment is null || string.IsNullOrWhiteSpace(comment.Body))
                 {
                     continue;
@@ -276,6 +290,18 @@ public partial class RebuildImpactModule : IPullRequestModule
                     (body.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, StringComparison.Ordinal) ||
                      IsLegacyRebuildGateHeading(body)))
                 {
+                    var hasExplicitCount = GovernanceCommentFormatter.TryParseRebuildGateCount(body, out var existingCount);
+                    if (!hasExplicitCount)
+                    {
+                        var countMatch = RebuildGateAffectedCountRegex().Match(body);
+                        hasExplicitCount = countMatch.Success && int.TryParse(countMatch.Groups[1].Value, out existingCount);
+                    }
+
+                    if (hasExplicitCount && existingCount != currentAffectedCount)
+                    {
+                        return false;
+                    }
+
                     return true;
                 }
             }

@@ -1,4 +1,5 @@
 using abaci_bot.Contexts;
+using abaci_bot.Options;
 using abaci_bot.Pipelines;
 using abaci_bot.Services;
 using Octokit;
@@ -13,11 +14,28 @@ namespace abaci_bot.Modules;
 /// Governs transitions across In Dev, Ready For Review, In Review, Blocked, and Complete states,
 /// and manages the Commits: Updated notification flag during captain reviews.
 /// </summary>
+[ModuleDoc(
+    Slug = "workflow-state",
+    DisplayName = "Workflow State",
+    Summary = "Tracks review progression, WIP titles, draft states, and merge completion.",
+    Triggers = ["pull_request.opened", "pull_request.synchronize", "pull_request.reopened", "pull_request.edited", "pull_request.converted_to_draft", "pull_request.ready_for_review", "pull_request.closed", "pull_request.labeled", "pull_request.unlabeled", "pull_request_review.submitted", "issue_comment.created"],
+    Writes = ["labels"],
+    Permissions = ["Issues: read & write", "Pull requests: read", "Organization members: read"],
+    DisplayOrder = 10)]
 public class WorkflowStateModule : IPullRequestModule
 {
     public string ModuleName => "WorkflowStateModule";
 
     public int Priority => 10;
+
+    public IReadOnlyCollection<string> ManagedLabels =>
+    [
+        GitHubLabels.WorkflowInDev,
+        GitHubLabels.WorkflowReadyForReview,
+        GitHubLabels.WorkflowInReview,
+        GitHubLabels.WorkflowComplete,
+        GitHubLabels.CommitsUpdated
+    ];
 
     /// <summary>
     /// Filters events to only those that can trigger workflow state changes.
@@ -30,6 +48,7 @@ public class WorkflowStateModule : IPullRequestModule
                 context.PullRequestAction == PullRequestAction.Opened ||
                 context.PullRequestAction == PullRequestAction.Synchronize ||
                 context.PullRequestAction == PullRequestAction.Reopened ||
+                context.PullRequestAction == PullRequestAction.Edited ||
                 context.PullRequestAction == PullRequestAction.ConvertedToDraft ||
                 context.PullRequestAction == PullRequestAction.ReadyForReview ||
                 context.PullRequestAction == PullRequestAction.Closed ||
@@ -62,6 +81,11 @@ public class WorkflowStateModule : IPullRequestModule
     private static Task ProcessPullRequestEventAsync(PullRequestContext context)
     {
         var action = context.PullRequestAction;
+        if (action == PullRequestAction.Edited && context.PreviousTitle is null)
+        {
+            return Task.CompletedTask;
+        }
+
         var isBlocked = context.IsBlocked;
 
         // When "Workflow: Blocked" is added, temporarily remove active review and development labels
@@ -88,7 +112,10 @@ public class WorkflowStateModule : IPullRequestModule
             if (context.PullRequestEvent is PullRequestUnlabeledEvent unlabeledEvent &&
                 WorkflowHelper.IsBlockedLabel(unlabeledEvent.Label?.Name))
             {
-                if (!context.IsBlocked && !context.IsTerminal)
+                if (!context.IsBlocked && !context.IsTerminal &&
+                    !context.ExistingLabels.Contains(GitHubLabels.WorkflowReadyForReview) &&
+                    !context.ExistingLabels.Contains(GitHubLabels.WorkflowInDev) &&
+                    !context.ExistingLabels.Contains(GitHubLabels.WorkflowInReview))
                 {
                     if (context.IsDraft || WipTitleHelper.IsWip(context.Title))
                     {

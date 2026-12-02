@@ -49,13 +49,13 @@ internal static class ConfigSchemaCatalog
             "SpdxCompliance",
             "SPDX license compliance",
             "Options/SpdxComplianceOptions.cs",
-            "Options/DocumentationLink.cs"),
+            "Options/SpdxComplianceOptionsValidator.cs"),
         new(
             typeof(CveSecurityOptions),
             "CveSecurity",
             "CVE detection and lifecycle",
             "Options/CveSecurityOptions.cs",
-            "Options/DocumentationLink.cs"),
+            "Options/CveSecurityOptionsValidator.cs"),
         new(
             typeof(RebuildImpactOptions),
             "RebuildImpact",
@@ -222,7 +222,8 @@ internal static class ConfigSchemaCatalog
                 MapKeyFormat: attr?.MapKeyFormat,
                 MapValueFormat: attr?.MapValueFormat,
                 NestedFields: nestedFields,
-                ItemFields: itemFields));
+                ItemFields: itemFields,
+                Advanced: attr?.Advanced ?? false));
         }
 
         return descriptors;

@@ -12,9 +12,9 @@ public class PackageUpdateOptionsValidator : IValidateOptions<PackageUpdateOptio
     {
         var failures = new List<string>();
 
-        if (options.CheckIntervalHours <= 0)
+        if (options.CheckIntervalHours <= 0 || options.CheckIntervalHours > 8760)
         {
-            failures.Add($"{nameof(options.CheckIntervalHours)} must be positive (got {options.CheckIntervalHours}).");
+            failures.Add($"{nameof(options.CheckIntervalHours)} must be between 1 and 8760 (got {options.CheckIntervalHours}).");
         }
 
         if (options.MaxCandidatesPerSweep <= 0)
@@ -32,9 +32,9 @@ public class PackageUpdateOptionsValidator : IValidateOptions<PackageUpdateOptio
             failures.Add($"{nameof(options.FailedPrTtlDays)} must be between 1 and 363 (got {options.FailedPrTtlDays}).");
         }
 
-        if (options.CooldownHours < 0)
+        if (options.CooldownHours < 0 || options.CooldownHours > 8760)
         {
-            failures.Add($"{nameof(options.CooldownHours)} cannot be negative (got {options.CooldownHours}).");
+            failures.Add($"{nameof(options.CooldownHours)} must be between 0 and 8760 (got {options.CooldownHours}).");
         }
 
         if (options.MaxConsecutiveFailures <= 0)
@@ -42,9 +42,9 @@ public class PackageUpdateOptionsValidator : IValidateOptions<PackageUpdateOptio
             failures.Add($"{nameof(options.MaxConsecutiveFailures)} must be positive (got {options.MaxConsecutiveFailures}).");
         }
 
-        if (options.GiveUpIssueCooldownDays <= 0)
+        if (options.GiveUpIssueCooldownDays <= 0 || options.GiveUpIssueCooldownDays > 3650)
         {
-            failures.Add($"{nameof(options.GiveUpIssueCooldownDays)} must be positive (got {options.GiveUpIssueCooldownDays}).");
+            failures.Add($"{nameof(options.GiveUpIssueCooldownDays)} must be between 1 and 3650 (got {options.GiveUpIssueCooldownDays}).");
         }
 
         if (options.MinRateLimitRemaining < 0)
@@ -62,14 +62,15 @@ public class PackageUpdateOptionsValidator : IValidateOptions<PackageUpdateOptio
             failures.Add($"{nameof(options.MaxArchiveBytes)} cannot be negative (got {options.MaxArchiveBytes}).");
         }
 
-        if (string.IsNullOrWhiteSpace(options.TargetRepository) || options.TargetRepository.Split('/').Length != 2)
+        if (!IsValidOwnerRepo(options.TargetRepository))
         {
             failures.Add($"{nameof(options.TargetRepository)} must be in 'owner/repo' format (got '{options.TargetRepository}').");
         }
 
-        if (options.Lookout != null && options.Lookout.StaleThresholdHours <= 0)
+        if (options.Lookout != null &&
+            (options.Lookout.StaleThresholdHours <= 0 || options.Lookout.StaleThresholdHours > 8760))
         {
-            failures.Add($"{nameof(options.Lookout.StaleThresholdHours)} must be positive (got {options.Lookout.StaleThresholdHours}).");
+            failures.Add($"{nameof(options.Lookout.StaleThresholdHours)} must be between 1 and 8760 (got {options.Lookout.StaleThresholdHours}).");
         }
 
         if (options.RustCratePoller != null)
@@ -90,5 +91,20 @@ public class PackageUpdateOptionsValidator : IValidateOptions<PackageUpdateOptio
         return failures.Count > 0
             ? ValidateOptionsResult.Fail(failures)
             : ValidateOptionsResult.Success;
+    }
+
+    internal static bool IsValidOwnerRepo(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var parts = value.Trim().Split('/');
+        return parts.Length == 2
+            && parts[0].Length > 0
+            && parts[1].Length > 0
+            && !parts[0].Any(char.IsWhiteSpace)
+            && !parts[1].Any(char.IsWhiteSpace);
     }
 }

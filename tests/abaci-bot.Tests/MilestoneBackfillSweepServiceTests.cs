@@ -223,6 +223,30 @@ public class MilestoneBackfillSweepServiceTests
         await _gitHub.Received(1).SetIssueMilestoneAsync("owner", "repo", 202, 88, Arg.Any<CancellationToken>());
     }
 
+    [Fact]
+    public async Task RunSweepAsync_WhenRepoSearchIsCancelledByCaller_PropagatesOperationCanceledException()
+    {
+        var options = Microsoft.Extensions.Options.Options.Create(new MilestoneSyncOptions
+        {
+            Enabled = true,
+            DryRun = false,
+            RepositoryAllowList = new List<string> { "owner/repo1", "owner/repo2" }
+        });
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        _gitHub.SearchMergedPullRequestsWithoutMilestoneAsync("owner", "repo1", Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>())
+            .Returns<GitHubSearchPageResult<Issue>>(_ => throw new OperationCanceledException(cts.Token));
+
+        var service = new MilestoneBackfillSweepService(_gitHub, _resolver, options, NullLogger<MilestoneBackfillSweepService>.Instance)
+        {
+            StartupDelay = TimeSpan.Zero
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.RunSweepAsync(cts.Token));
+        await _gitHub.DidNotReceive().SearchMergedPullRequestsWithoutMilestoneAsync("owner", "repo2", Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>());
+    }
+
     private sealed class TestableMilestoneBackfillSweepService : MilestoneBackfillSweepService
     {
         public TestableMilestoneBackfillSweepService(

@@ -55,7 +55,8 @@ public readonly record struct RefreshResult(RefreshOutcome Outcome, Exception? E
 public sealed record PendingCommentSection(
     string Body,
     bool IncludeGeneralDocs = false,
-    IReadOnlyList<DocumentationLink>? DocumentationLinks = null);
+    IReadOnlyList<DocumentationLink>? DocumentationLinks = null,
+    bool IsRebuildGate = false);
 
 /// <summary>
 /// Represents an idempotent single-marker notice comment lifecycle action queued by a module
@@ -334,12 +335,16 @@ public class PullRequestContext
     public void AddPendingComment(
         string body,
         bool includeGeneralDocs = false,
-        IReadOnlyList<DocumentationLink>? documentationLinks = null)
+        IReadOnlyList<DocumentationLink>? documentationLinks = null,
+        bool isRebuildGate = false)
     {
         var linksSnapshot = documentationLinks
             ?.Select(static link => link is null ? null! : link with { })
             .ToArray();
-        PendingComments.Add(new PendingCommentSection(body, includeGeneralDocs, linksSnapshot));
+        var normalizedIsRebuildGate = isRebuildGate ||
+            (!string.IsNullOrEmpty(body) &&
+             body.Contains(Services.GovernanceCommentFormatter.RebuildGateCommentMarker, StringComparison.Ordinal));
+        PendingComments.Add(new PendingCommentSection(body, includeGeneralDocs, linksSnapshot, normalizedIsRebuildGate));
     }
 
     /// <summary>
@@ -358,8 +363,8 @@ public class PullRequestContext
     public AbiDiffResult? AbiResult { get; set; }
 
     /// <summary>
-    /// Target milestone number to assign to the pull request upon pipeline completion.
-    /// Applied independently in channel 3 without affecting label synchronizations.
+    /// Target milestone number to assign to the pull request after label writes and recovery complete.
+    /// Executed in its own isolated post-label stage without rolling back committed labels on failure.
     /// </summary>
     public int? TargetMilestone { get; set; }
 

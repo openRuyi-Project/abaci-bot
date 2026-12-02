@@ -51,13 +51,15 @@ public class ConversationGuardOptions
     [ConfigField(
         Description = "Maximum inactive closed PRs locked per repository per sweep (500 is the search transport cap; remaining PRs defer to the next sweep).",
         Unit = "pull requests per repository per sweep",
-        Range = "1..500")]
+        Range = "1..500",
+        Advanced = true)]
     public int MaxLocksPerSweep { get; set; } = 50;
 
     [ConfigField(
         Description = "Module-specific documentation links appended to persistent ConversationGuard announcements and replies (omitted on ephemeral replies and dry-run logs).",
         Format = "JSON array of up to 5 objects { \"Title\": \"...\", \"TitleZh\": \"...\" (optional), \"Url\": \"https://...\" }",
         EmptyBehavior = "no documentation links are appended to ConversationGuard comments.",
-        Example = "[{ \"Title\": \"Moderation Policy\", \"TitleZh\": \"协作管理规范\", \"Url\": \"https://openruyi.org/docs/moderation\" }]")]
+        Example = "[{ \"Title\": \"Moderation Policy\", \"TitleZh\": \"协作管理规范\", \"Url\": \"https://openruyi.org/docs/moderation\" }]",
+        Advanced = true)]
     public List<DocumentationLink> DocumentationLinks { get; set; } = new();
 }

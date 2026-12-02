@@ -15,47 +15,47 @@ public record LabelDiffResult(IReadOnlyList<string> LabelsToAdd, IReadOnlyList<s
 /// </summary>
 public class LabelMutexEngine
 {
-    private readonly List<HashSet<string>> _mutexGroups = new()
-    {
+    private readonly List<(string Name, HashSet<string> Labels)> _namedMutexGroups =
+    [
         // 1. Workflow primary lifecycle state (single-choice)
-        new(StringComparer.OrdinalIgnoreCase)
+        ("Workflow", new(StringComparer.OrdinalIgnoreCase)
         {
             GitHubLabels.WorkflowInDev,
             GitHubLabels.WorkflowReadyForReview,
             GitHubLabels.WorkflowInReview,
             GitHubLabels.WorkflowBlocked,
             GitHubLabels.WorkflowComplete
-        },
+        }),
         // 2. Community contributor classification (single-choice)
-        new(StringComparer.OrdinalIgnoreCase)
+        ("Contribution", new(StringComparer.OrdinalIgnoreCase)
         {
             GitHubLabels.CommunityStudent,
             GitHubLabels.CommunityContribution
-        },
+        }),
         // 3. Target release branch classification (single-choice)
-        new(StringComparer.OrdinalIgnoreCase)
+        ("Target", new(StringComparer.OrdinalIgnoreCase)
         {
             GitHubLabels.TargetRolling,
             GitHubLabels.TargetLts
-        },
+        }),
         // 4. Security vulnerability severity mapping (forward-looking single-choice)
-        new(StringComparer.OrdinalIgnoreCase)
+        ("Severity", new(StringComparer.OrdinalIgnoreCase)
         {
             GitHubLabels.Severity1,
             GitHubLabels.Severity2,
             GitHubLabels.Severity3,
             GitHubLabels.Severity4
-        },
+        }),
         // 5. CVE tracking lifecycle state (forward-looking single-choice)
-        new(StringComparer.OrdinalIgnoreCase)
+        ("Vulnerability Lifecycle", new(StringComparer.OrdinalIgnoreCase)
         {
             GitHubLabels.VulnerabilityDetected,
             GitHubLabels.VulnerabilityFixedPending,
             GitHubLabels.VulnerabilityResolved,
             GitHubLabels.VulnerabilityDismissed
-        },
+        }),
         // 6. Downstream rebuild package count tier (forward-looking single-choice)
-        new(StringComparer.OrdinalIgnoreCase)
+        ("Rebuild", new(StringComparer.OrdinalIgnoreCase)
         {
             GitHubLabels.Rebuild0,
             GitHubLabels.Rebuild1To10,
@@ -65,16 +65,23 @@ public class LabelMutexEngine
             GitHubLabels.Rebuild1001To2500,
             GitHubLabels.Rebuild2501To5000,
             GitHubLabels.Rebuild5001Plus
-        },
+        }),
         // 7. Attention freshness state (single-choice; Status: stale-exempt is orthogonal and intentionally excluded)
-        new(StringComparer.OrdinalIgnoreCase)
+        ("Attention Freshness", new(StringComparer.OrdinalIgnoreCase)
         {
             GitHubLabels.StatusNew,
             GitHubLabels.StatusStale
-        }
-    };
+        })
+    ];
 
-    internal IReadOnlyList<IReadOnlySet<string>> MutexGroups => _mutexGroups;
+    private IReadOnlyList<HashSet<string>> _mutexGroups =>
+        _namedMutexGroups.Select(static g => g.Labels).ToList();
+
+    internal IReadOnlyList<IReadOnlySet<string>> MutexGroups =>
+        _namedMutexGroups.Select(static g => (IReadOnlySet<string>)g.Labels).ToList();
+
+    internal IReadOnlyList<(string Name, IReadOnlySet<string> Labels)> NamedMutexGroups =>
+        _namedMutexGroups.Select(static g => (g.Name, (IReadOnlySet<string>)g.Labels)).ToList();
 
     /// <summary>
     /// Computes the net label additions and removals required to reflect module intents

@@ -675,17 +675,20 @@ public class CveActiveWatchServiceTests
         {
             Enabled = true,
             DryRun = false,
-            TargetRepository = "owner/repo"
+            TargetRepository = "owner/repo",
+            PackagesPerSweep = 2
         });
 
+        var stateStoreMock = Substitute.For<IBotStateStore>();
         var service = new CveActiveWatchService(
-            gitHubMock, scannerMock, options, catalogProvider: catalogProvider, pagedIssueSearch: pagedSearchMock);
+            gitHubMock, scannerMock, options, catalogProvider: catalogProvider, pagedIssueSearch: pagedSearchMock, stateStore: stateStoreMock);
 
         await service.RunScanSweepAsync();
 
-        // Indexed issue is updated normally; unindexed issue deferred fail-closed (zero CreateIssueAsync calls)
+        // Indexed issue is updated normally; unindexed issue deferred fail-closed (zero CreateIssueAsync calls, watermark does not advance)
         await gitHubMock.Received(1).UpdateIssueAsync("owner", "repo", 1000, Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
         await gitHubMock.DidNotReceiveWithAnyArgs().CreateIssueAsync(default!, default!, default!, default!, default!, default);
+        stateStoreMock.DidNotReceive().SetCursorWatermark("cve-active-watch:owner/repo", Arg.Any<string>());
     }
 
     [Fact]
@@ -1964,13 +1967,24 @@ public class CveActiveWatchServiceTests
             }),
             logger: logger,
             healthState: health);
-        using (var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50)))
+        await disabledSvc.StartAsync(CancellationToken.None);
+        try
         {
-            await disabledSvc.StartAsync(cts.Token);
-            await Task.Delay(25);
+            SourceHealthSnapshot? entry = null;
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (!health.GetSourceHealth().TryGetValue(CveActiveWatchService.HealthSourceName, out entry) &&
+                   DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.True(entry != null, $"Timed out waiting for '{CveActiveWatchService.HealthSourceName}' health outcome.");
+            Assert.Equal("disabled", entry!.Status);
+        }
+        finally
+        {
             await disabledSvc.StopAsync(CancellationToken.None);
         }
-        Assert.Equal("disabled", health.GetSourceHealth()[CveActiveWatchService.HealthSourceName].Status);
 
         // 2. Invalid TargetRepository records "failed"
         var invalidRepoSvc = new CveActiveWatchService(

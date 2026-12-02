@@ -34,17 +34,17 @@ public class StaleLifecycleOptions
     public List<string> ExcludedRepositories { get; set; } = new();
 
     [ConfigField(
-        Description = "Inactive days before an issue or PR is marked with Status: Stale (only used when Enabled=true and DryRun=false).",
+        Description = "Inactive days before an issue or PR is marked with Status: Stale (also used in dry-run candidate previews).",
         Unit = "days",
-        Range = "> 0",
-        EmptyBehavior = "values <= 0 are rejected by startup validation.")]
+        Range = "1..3650",
+        EmptyBehavior = "values outside 1..3650 are rejected by startup validation.")]
     public int StaleDays { get; set; } = 30;
 
     [ConfigField(
         Description = "Grace period in days after Status: Stale before automatic closure (anchored by the stale comment).",
         Unit = "days",
-        Range = "> 0",
-        EmptyBehavior = "values <= 0 are rejected by startup validation.")]
+        Range = "1..3650",
+        EmptyBehavior = "values outside 1..3650 are rejected by startup validation.")]
     public int CloseDays { get; set; } = 7;
 
     [ConfigField(
@@ -72,13 +72,15 @@ public class StaleLifecycleOptions
     [ConfigField(
         Description = "Comment template posted when an issue or PR is marked with Status: Stale.",
         Format = "Markdown text supporting {StaleDays} and {CloseDays} placeholders",
-        EmptyBehavior = "the built-in default stale notification message is posted.")]
+        EmptyBehavior = "the built-in default stale notification message is posted.",
+        Advanced = true)]
     public string StaleCommentTemplate { get; set; } = DefaultStaleCommentTemplate;
 
     [ConfigField(
         Description = "Comment template posted when a stale issue or PR is automatically closed.",
         Format = "Markdown text supporting the {CloseDays} placeholder",
-        EmptyBehavior = "the built-in default close notification message is posted.")]
+        EmptyBehavior = "the built-in default close notification message is posted.",
+        Advanced = true)]
     public string CloseCommentTemplate { get; set; } = DefaultCloseCommentTemplate;
 
     /// <summary>
@@ -115,28 +117,32 @@ public class StaleLifecycleOptions
     [ConfigField(
         Description = "Execution interval controlling how often an enabled worker starts a new sweep.",
         Unit = "hours",
-        Range = "> 0",
-        EmptyBehavior = "values <= 0 are rejected by startup validation.")]
+        Range = "1..8760",
+        EmptyBehavior = "values outside 1..8760 are rejected by startup validation.",
+        Advanced = true)]
     public int CheckIntervalHours { get; set; } = 24;
 
     [ConfigField(
         Description = "Delay inserted between individual GitHub API candidate operations to prevent burst throttling.",
         Unit = "milliseconds",
         Range = ">= 0",
-        EmptyBehavior = "0 means no delay between GitHub API calls.")]
+        EmptyBehavior = "0 means no delay between GitHub API calls.",
+        Advanced = true)]
     public int RequestThrottleMilliseconds { get; set; } = 500;
 
     [ConfigField(
         Description = "Minimum remaining GitHub API quota required before starting a stale sweep.",
         Unit = "API requests remaining",
         Range = ">= 0",
-        EmptyBehavior = "0 disables the quota gate so sweeps start regardless of remaining quota.")]
+        EmptyBehavior = "0 disables the quota gate so sweeps start regardless of remaining quota.",
+        Advanced = true)]
     public int MinRateLimitRemaining { get; set; } = 100;
 
     [ConfigField(
         Description = "Module-specific documentation links appended to stale warning and auto-close comments.",
         Format = "JSON array of up to 5 objects { \"Title\": \"...\", \"TitleZh\": \"...\" (optional), \"Url\": \"https://...\" }",
         EmptyBehavior = "no documentation links are appended to stale lifecycle comments.",
-        Example = "[{ \"Title\": \"Stale Policy\", \"TitleZh\": \"过期清理规则\", \"Url\": \"https://openruyi.org/docs/stale\" }]")]
+        Example = "[{ \"Title\": \"Stale Policy\", \"TitleZh\": \"过期清理规则\", \"Url\": \"https://openruyi.org/docs/stale\" }]",
+        Advanced = true)]
     public List<DocumentationLink> DocumentationLinks { get; set; } = new();
 }

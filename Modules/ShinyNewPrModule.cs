@@ -16,6 +16,15 @@ namespace abaci_bot.Modules;
 /// Automatically schedules removal of the "Status: New" label as soon as the first valid human review
 /// or comment (from someone other than the author and bots) is submitted.
 /// </summary>
+[ModuleDoc(
+    Slug = "workflow-state",
+    Anchor = "shiny-new-pr-governance",
+    DisplayName = "New PR Triage",
+    Summary = "Tags newly opened PRs with `Status: New`; removes upon first human response.",
+    Triggers = ["pull_request.opened", "pull_request_review.submitted", "pull_request_review_comment.created", "issue_comment.created"],
+    Writes = ["labels"],
+    Permissions = ["Issues: read & write", "Pull requests: read"],
+    DisplayOrder = 20)]
 public class ShinyNewPrModule : IPullRequestModule
 {
     private readonly BotDetectionOptions _botOptions;
@@ -25,6 +34,8 @@ public class ShinyNewPrModule : IPullRequestModule
     public string ModuleName => "ShinyNewPrModule";
 
     public int Priority => 15;
+
+    public IReadOnlyCollection<string> ManagedLabels => [GitHubLabels.StatusNew];
 
     public ShinyNewPrModule(
         IOptions<BotDetectionOptions>? botOptions = null,

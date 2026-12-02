@@ -11,6 +11,15 @@ namespace abaci_bot.Modules;
 /// Governance module assessing binary ABI compatibility changes using Libabigail abidiff.
 /// Flags PRs with Impact: ABI and Impact: Breaking Change when ABI breakage is detected.
 /// </summary>
+[ModuleDoc(
+    Slug = "abi-compliance",
+    DisplayName = "ABI Compliance",
+    Summary = "Compares compiled RPMs using Libabigail `abipkgdiff` to detect binary breaking changes.",
+    OptionsSection = "AbiCompliance",
+    Triggers = ["workflow_run.completed"],
+    Writes = ["labels", "comments"],
+    Permissions = ["Issues: read & write", "Pull requests: read", "Actions: read"],
+    DisplayOrder = 130)]
 public class AbiComplianceModule : IPullRequestModule
 {
     private readonly IAbiDiffService _abiDiffService;

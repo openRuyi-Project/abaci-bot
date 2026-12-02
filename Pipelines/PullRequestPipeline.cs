@@ -264,9 +264,19 @@ public class PullRequestPipeline
             {
                 if (ex is OperationCanceledException || cancellationToken.IsCancellationRequested)
                 {
-                    _logger?.LogWarning(
-                        "Pipeline cancelled after {AttemptedWrites} attempted writes (recovery applied {RecoveryWrites} writes) for pull request {Owner}/{Repo}#{PrNumber}; automated recovery successfully reconciled state. Re-throwing cancellation.",
-                        tracker.AttemptedWrites, recoveryTracker?.CompletedWrites ?? 0, context.Owner, context.Repo, context.PrNumber);
+                    if (!cancellationToken.IsCancellationRequested)
+                    {
+                        _logger?.LogWarning(
+                            "Transport timeout during label write after {AttemptedWrites} attempted writes (recovery applied {RecoveryWrites} writes) for pull request {Owner}/{Repo}#{PrNumber}; automated recovery successfully reconciled state. Re-throwing for delivery retry.",
+                            tracker.AttemptedWrites, recoveryTracker?.CompletedWrites ?? 0, context.Owner, context.Repo, context.PrNumber);
+                    }
+                    else
+                    {
+                        _logger?.LogWarning(
+                            "Pipeline cancelled after {AttemptedWrites} attempted writes (recovery applied {RecoveryWrites} writes) for pull request {Owner}/{Repo}#{PrNumber}; automated recovery successfully reconciled state. Re-throwing cancellation.",
+                            tracker.AttemptedWrites, recoveryTracker?.CompletedWrites ?? 0, context.Owner, context.Repo, context.PrNumber);
+                    }
+
                     cancellationToken.ThrowIfCancellationRequested();
                     throw;
                 }
@@ -410,15 +420,13 @@ public class PullRequestPipeline
         var carriedCount = carried?.Count ?? 0;
         var merged = new List<PendingCommentSection>(carriedCount + pendingComments.Count);
         var indexByBody = new Dictionary<string, int>(StringComparer.Ordinal);
-        var hasCurrentRebuildGate = pendingComments.Any(c =>
-            c.Body.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, StringComparison.Ordinal));
+        var hasCurrentRebuildGate = pendingComments.Any(c => c.IsRebuildGate);
 
         if (carried != null)
         {
             foreach (var prior in carried)
             {
-                if ((hasCurrentRebuildGate || rebuildGateConfirmedOnRemote) &&
-                    prior.Body.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, StringComparison.Ordinal))
+                if ((hasCurrentRebuildGate || rebuildGateConfirmedOnRemote) && prior.IsRebuildGate)
                 {
                     continue;
                 }
@@ -444,18 +452,22 @@ public class PullRequestPipeline
         {
             var existing = merged[existingIndex];
             var mergedIncludeGeneral = existing.IncludeGeneralDocs || section.IncludeGeneralDocs;
+            var mergedIsRebuildGate = existing.IsRebuildGate || section.IsRebuildGate;
             IReadOnlyList<Options.DocumentationLink>? mergedLinks = (existing.DocumentationLinks, section.DocumentationLinks) switch
             {
                 (null or { Count: 0 }, _) => section.DocumentationLinks,
                 (_, null or { Count: 0 }) => existing.DocumentationLinks,
                 _ => [.. existing.DocumentationLinks, .. section.DocumentationLinks]
             };
-            if (mergedIncludeGeneral != existing.IncludeGeneralDocs || !ReferenceEquals(mergedLinks, existing.DocumentationLinks))
+            if (mergedIncludeGeneral != existing.IncludeGeneralDocs ||
+                mergedIsRebuildGate != existing.IsRebuildGate ||
+                !ReferenceEquals(mergedLinks, existing.DocumentationLinks))
             {
                 merged[existingIndex] = existing with
                 {
                     IncludeGeneralDocs = mergedIncludeGeneral,
-                    DocumentationLinks = mergedLinks
+                    DocumentationLinks = mergedLinks,
+                    IsRebuildGate = mergedIsRebuildGate
                 };
             }
         }
@@ -547,8 +559,7 @@ public class PullRequestPipeline
             return;
         }
 
-        var hasRebuildGateMarker = effectiveComments.Any(c =>
-            c.Body.Contains(GovernanceCommentFormatter.RebuildGateCommentMarker, StringComparison.Ordinal));
+        var hasRebuildGateMarker = effectiveComments.Any(c => c.IsRebuildGate);
 
         var botDisplayName = await TryResolveBotDisplayNameAsync(cancellationToken);
         var sb = new System.Text.StringBuilder();
@@ -815,6 +826,40 @@ public class PullRequestPipeline
         return null;
     }
 
+    private IssueComment? FindOwnBotCommentByMarker(
+        IReadOnlyList<IssueComment>? comments,
+        string marker,
+        string botDisplayName)
+    {
+        if (comments == null || comments.Count == 0)
+        {
+            return null;
+        }
+
+        var isPatMode = _botIdentity?.IsPatMode ?? false;
+        for (int i = comments.Count - 1; i >= 0; i--)
+        {
+            var comment = comments[i];
+            if (comment.Body == null)
+            {
+                continue;
+            }
+
+            if (comment.Body.Contains("<!-- abaci-bot:review-notes:", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (comment.Body.AsSpan().TrimEnd().EndsWith(marker, StringComparison.Ordinal) &&
+                BotCommitOwnership.IsOwnBotComment(comment, botDisplayName, isPatMode))
+            {
+                return comment;
+            }
+        }
+
+        return null;
+    }
+
     private async Task FlushPendingNoticesAsync(
         PullRequestContext context,
         CancellationToken cancellationToken)
@@ -824,9 +869,15 @@ public class PullRequestPipeline
             return;
         }
 
+        var botDisplayName = await TryResolveBotDisplayNameAsync(cancellationToken);
+        IReadOnlyList<IssueComment>? cachedRemoteComments = null;
+        var remoteCommentsAttempted = false;
+        var remoteCommentsFetchFailed = false;
+        Dictionary<string, string>? createdMarkers = null;
         var intents = context.PendingNotices.ToList();
         foreach (var intent in intents)
         {
+            var completedOrNonRetriable = false;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -874,13 +925,102 @@ public class PullRequestPipeline
                 }
                 else if (!string.IsNullOrWhiteSpace(intent.Body))
                 {
-                    await _gitHubService.CreateCommentAsync(
-                        context.Owner,
-                        context.Repo,
-                        context.PrNumber,
-                        intent.Body,
-                        cancellationToken);
+                    IssueComment? existingNotice = null;
+                    if (!string.IsNullOrWhiteSpace(intent.Marker) && !string.IsNullOrWhiteSpace(botDisplayName))
+                    {
+                        var normalizedDesiredBody = intent.Body.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+                        if (createdMarkers != null && createdMarkers.TryGetValue(intent.Marker, out var previousBody))
+                        {
+                            if (!string.Equals(previousBody, normalizedDesiredBody, StringComparison.Ordinal))
+                            {
+                                _logger?.LogWarning(
+                                    "Duplicate pending notice marker {Marker} with differing body in the same flush on {Owner}/{Repo}#{PrNumber}; keeping first-created body.",
+                                    intent.Marker, context.Owner, context.Repo, context.PrNumber);
+                            }
+                            else
+                            {
+                                _logger?.LogDebug(
+                                    "Skipping duplicate pending notice marker {Marker} already created in this flush on {Owner}/{Repo}#{PrNumber}.",
+                                    intent.Marker, context.Owner, context.Repo, context.PrNumber);
+                            }
+
+                            completedOrNonRetriable = true;
+                            continue;
+                        }
+
+                        if (!remoteCommentsAttempted)
+                        {
+                            remoteCommentsAttempted = true;
+                            try
+                            {
+                                cachedRemoteComments = await _gitHubService.GetIssueCommentsAsync(
+                                    context.Owner,
+                                    context.Repo,
+                                    context.PrNumber,
+                                    cancellationToken);
+                            }
+                            catch (Exception ex) when (TransientErrorPolicy.IsNonRetriable(ex))
+                            {
+                                remoteCommentsFetchFailed = true;
+                                throw;
+                            }
+                        }
+
+                        if (remoteCommentsFetchFailed)
+                        {
+                            _logger?.LogWarning(
+                                "Skipping unverified notice {Marker} on PR {Owner}/{Repo}#{PrNumber} after non-retriable comment list failure.",
+                                intent.Marker, context.Owner, context.Repo, context.PrNumber);
+                            completedOrNonRetriable = true;
+                            continue;
+                        }
+
+                        existingNotice = FindOwnBotCommentByMarker(cachedRemoteComments, intent.Marker, botDisplayName);
+                    }
+
+                    if (existingNotice != null)
+                    {
+                        var normalizedExisting = (existingNotice.Body ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+                        var normalizedDesired = intent.Body.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+                        if (!string.Equals(normalizedExisting, normalizedDesired, StringComparison.Ordinal))
+                        {
+                            try
+                            {
+                                await _gitHubService.UpdateCommentAsync(
+                                    context.Owner,
+                                    context.Repo,
+                                    existingNotice.Id,
+                                    intent.Body,
+                                    cancellationToken);
+                            }
+                            catch (NotFoundException)
+                            {
+                                await _gitHubService.CreateCommentAsync(
+                                    context.Owner,
+                                    context.Repo,
+                                    context.PrNumber,
+                                    intent.Body,
+                                    cancellationToken);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        await _gitHubService.CreateCommentAsync(
+                            context.Owner,
+                            context.Repo,
+                            context.PrNumber,
+                            intent.Body,
+                            cancellationToken);
+                        if (!string.IsNullOrWhiteSpace(intent.Marker))
+                        {
+                            (createdMarkers ??= new Dictionary<string, string>(StringComparer.Ordinal))[intent.Marker] =
+                                intent.Body.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+                        }
+                    }
                 }
+
+                completedOrNonRetriable = true;
             }
             catch (OperationCanceledException)
             {
@@ -896,6 +1036,7 @@ public class PullRequestPipeline
                     nameof(PullRequestPipeline),
                     ex,
                     $"Non-retriable notice failure ({intent.Marker}) on {context.Owner}/{context.Repo}#{context.PrNumber}");
+                completedOrNonRetriable = true;
             }
             catch (Exception ex)
             {
@@ -909,8 +1050,13 @@ public class PullRequestPipeline
                     intent.Marker, context.Owner, context.Repo, context.PrNumber);
                 throw new CommentPostingTransientException(ex);
             }
+            finally
+            {
+                if (completedOrNonRetriable)
+                {
+                    context.PendingNotices.Remove(intent);
+                }
+            }
         }
-
-        context.PendingNotices.Clear();
     }
 }

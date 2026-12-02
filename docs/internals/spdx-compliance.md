@@ -1,0 +1,66 @@
+# SPDX License Compliance Module
+
+Validates that `License:` declarations in changed RPM `.spec` files conform to canonical SPDX license expressions.
+
+---
+
+## 1. Purpose and Trigger Events
+
+Maintains legal and open-source license compliance across package repositories by detecting non-standard, deprecated, or invalid license identifiers in package specifications.
+
+### Trigger Events
+- `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review`)
+
+---
+
+## 2. Evaluation Logic and Workflow
+
+```mermaid
+flowchart TD
+    Spec["Changed .spec File"] --> Parse["Extract License: Header"]
+    Parse --> Tokenize["Tokenize Operators (AND, OR, WITH)"]
+    Tokenize --> Validate{"Is identifier in Canonical SPDX Database?"}
+    Validate -- Yes --> Clean["No Action / Clear Previous Issue"]
+    Validate -- No --> AliasCheck{"Is valid alias AND AllowLegacyAliases = true?"}
+    AliasCheck -- Yes --> Clean
+    AliasCheck -- No --> FlagIssue["Add Compliance: License Issue<br>Post Diagnostic Comment"]
+```
+
+---
+
+## 3. Managed Labels
+
+- `Compliance: License Issue`: Applied when one or more license identifiers in changed specs fail SPDX validation.
+
+---
+
+## 4. Configuration Options
+
+See [spdx-compliance.md](../modules/spdx-compliance.md) and [appsettings.demo.jsonc](../../appsettings.demo.jsonc) for configuration options.
+
+---
+
+## 5. Failure Handling and Fallback Semantics
+
+- **Remote API Unavailability**: If `spdx.org` is unreachable during background updates, the module falls back to its built-in embedded canonical SPDX dataset without interrupting review workflows.
+- **Complex Expressions**: Supports compound expressions containing parentheses, `AND`, `OR`, and `WITH <Exception>`.
+
+---
+
+## 6. Minimal Configuration Example
+
+```json
+{
+  "SpdxCompliance": {
+    "Enabled": true,
+    "AllowLegacyAliases": true,
+    "AutoUpdateIntervalHours": 24
+  }
+}
+```
+
+---
+
+## 7. Relevant Test Suites
+
+- `tests/abaci-bot.Tests/SpdxComplianceModuleTests.cs`

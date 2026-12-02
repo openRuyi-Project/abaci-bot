@@ -13,6 +13,15 @@ namespace abaci_bot.Modules;
 /// Automatically assigns closed, merged pull requests without an existing milestone to the current month's release milestone (YYYY.MM).
 /// Creates the target milestone if enabled and missing, setting dueOn to the configured day of month.
 /// </summary>
+[ModuleDoc(
+    Slug = "milestone-sync",
+    DisplayName = "Milestone Automation",
+    Summary = "Automatically tags merged PRs with release milestone `YYYY.MM`; creates missing milestones.",
+    OptionsSection = "MilestoneSync",
+    Triggers = ["pull_request.closed (merged)", "schedule (SweepIntervalHours)"],
+    Writes = ["milestones"],
+    Permissions = ["Issues: read & write", "Pull requests: read"],
+    DisplayOrder = 160)]
 public class MilestoneSyncModule : IPullRequestModule
 {
     private readonly MilestoneSyncOptions _options;

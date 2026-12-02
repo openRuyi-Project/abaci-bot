@@ -24,6 +24,7 @@ public class ObsPostMergeVerifier
     private readonly ISpecCatalog? _specCatalog;
     private readonly IBotStateStore? _stateStore;
     private readonly IBotIdentityProvider? _botIdentity;
+    private readonly RuntimeHealthState? _runtimeHealth;
     private readonly ConcurrentDictionary<string, byte> _warnedNonShaRevisions = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly Regex PackageTitleRegex = new(
@@ -58,7 +59,8 @@ public class ObsPostMergeVerifier
         IObsBuildFreshnessGateway? freshnessGateway = null,
         ISpecCatalog? specCatalog = null,
         IBotStateStore? stateStore = null,
-        IBotIdentityProvider? botIdentity = null)
+        IBotIdentityProvider? botIdentity = null,
+        RuntimeHealthState? runtimeHealth = null)
     {
         _gitHubService = gitHubService;
         _obsBuildService = obsBuildService;
@@ -69,6 +71,7 @@ public class ObsPostMergeVerifier
         _specCatalog = specCatalog;
         _stateStore = stateStore;
         _botIdentity = botIdentity ?? gitHubService as IBotIdentityProvider;
+        _runtimeHealth = runtimeHealth;
     }
 
     private static readonly string[] BlockedLabels = { GitHubLabels.AutoUpdateBlocked };
@@ -239,7 +242,7 @@ public class ObsPostMergeVerifier
                             owner, repo, packageName,
                             $"Post-merge OBS build succeeded on PR #{pr.Number} (commit `{mergeSha}`). Closing tracking issue and resuming automated updates for `{packageName}`.",
                             openBlockedByPackage, ct);
-                        if (!hadOpenBlockedIssue || closedBlockedIssue)
+                        if (openBlockedByPackage != null && (!hadOpenBlockedIssue || closedBlockedIssue))
                         {
                             TryClearObsBlockCooldown(owner, repo, packageName);
                         }
@@ -349,8 +352,44 @@ public class ObsPostMergeVerifier
                     {
                         _logger?.LogWarning(
                             ex,
-                            "Failed to update OBS build verification comment {CommentId} on PR #{PrNumber}; falling back to creating a replacement comment.",
+                            "Failed to update OBS build verification comment {CommentId} on PR #{PrNumber}; re-checking remote comments before fallback.",
                             existingComment.Id, pr.Number);
+
+                        try
+                        {
+                            var refreshedComments = await _gitHubService.GetIssueCommentsAsync(owner, repo, pr.Number, ct);
+                            var refreshedExisting = refreshedComments.FirstOrDefault(c =>
+                                c.Id == existingComment.Id &&
+                                c.Body != null &&
+                                c.Body.Contains("### OBS Build Verification") &&
+                                BotCommitOwnership.IsOwnBotComment(c, ownCommentBotLogin, ownCommentIsPatMode))
+                                ?? refreshedComments.FirstOrDefault(c =>
+                                    c.Body != null &&
+                                    c.Body.Contains("### OBS Build Verification") &&
+                                    BotCommitOwnership.IsOwnBotComment(c, ownCommentBotLogin, ownCommentIsPatMode));
+
+                            if (refreshedExisting?.Body != null &&
+                                refreshedExisting.Body.Contains($"- **Status**: `{buildResult.Code}`") &&
+                                refreshedExisting.Body.Contains($"- **Synchronized Commit**: `{mergeSha}`"))
+                            {
+                                _logger?.LogDebug(
+                                    "OBS build verification comment {CommentId} on PR #{PrNumber} already reflects status {Status}; skipping fallback create.",
+                                    refreshedExisting.Id, pr.Number, buildResult.Code);
+                                continue;
+                            }
+                        }
+                        catch (Exception requeryEx) when (requeryEx is not OperationCanceledException)
+                        {
+                            _runtimeHealth?.RecordError(
+                                nameof(ObsPostMergeVerifier),
+                                requeryEx,
+                                $"Failed to re-query OBS build verification comment on PR #{pr.Number}");
+                            _logger?.LogWarning(
+                                requeryEx,
+                                "Failed to re-query comments on PR #{PrNumber} after ambiguous comment update failure; deferring to next sweep.",
+                                pr.Number);
+                            continue;
+                        }
                     }
                 }
 

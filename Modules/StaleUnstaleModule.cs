@@ -15,6 +15,15 @@ namespace abaci_bot.Modules;
 /// Automatically schedules removal of "Status: Stale" when human activity
 /// (new commit, reopen, human comment, or review) occurs on a pull request.
 /// </summary>
+[ModuleDoc(
+    Slug = "stale-lifecycle",
+    DisplayName = "Stale Lifecycle",
+    Summary = "Monitors inactivity, marks `Status: Stale`, and closes abandoned items.",
+    OptionsSection = "StaleLifecycle",
+    Triggers = ["pull_request.synchronize", "pull_request.reopened", "pull_request_review.submitted", "pull_request_review_comment.created", "issue_comment.created", "schedule (CheckIntervalHours)"],
+    Writes = ["labels", "comments", "issues (close)"],
+    Permissions = ["Issues: read & write", "Pull requests: read & write"],
+    DisplayOrder = 60)]
 public class StaleUnstaleModule : IPullRequestModule
 {
     private readonly BotDetectionOptions _botOptions;
@@ -24,6 +33,11 @@ public class StaleUnstaleModule : IPullRequestModule
     public string ModuleName => "StaleUnstaleModule";
 
     public int Priority => 12;
+
+    public IReadOnlyCollection<string> ManagedLabels =>
+    [
+        GitHubLabels.StatusStale
+    ];
 
     public StaleUnstaleModule(
         IOptions<BotDetectionOptions>? botOptions = null,

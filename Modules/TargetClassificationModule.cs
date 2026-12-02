@@ -12,6 +12,15 @@ namespace abaci_bot.Modules;
 /// Classifies pull requests into Target: Rolling or Target: LTS based on target repository and base branch.
 /// Automatically harmonizes with LabelMutexEngine for single-choice Target label mutual exclusion.
 /// </summary>
+[ModuleDoc(
+    Slug = "target-classification",
+    DisplayName = "Target Stream",
+    Summary = "Classifies release branches into `Target: Rolling` vs `Target: LTS`.",
+    OptionsSection = "TargetClassification",
+    Triggers = ["pull_request.opened", "pull_request.synchronize", "pull_request.reopened", "pull_request.ready_for_review", "pull_request.converted_to_draft", "pull_request.edited"],
+    Writes = ["labels"],
+    Permissions = ["Issues: read & write", "Pull requests: read"],
+    DisplayOrder = 50)]
 public class TargetClassificationModule : IPullRequestModule
 {
     private readonly TargetClassificationOptions _options;
@@ -25,6 +34,12 @@ public class TargetClassificationModule : IPullRequestModule
     public string ModuleName => "TargetClassificationModule";
 
     public int Priority => 25;
+
+    public IReadOnlyCollection<string> ManagedLabels =>
+    [
+        GitHubLabels.TargetRolling,
+        GitHubLabels.TargetLts
+    ];
 
     public TargetClassificationModule(IOptions<TargetClassificationOptions>? options = null)
     {

@@ -1,4 +1,5 @@
 using abaci_bot.Contexts;
+using abaci_bot.Options;
 using abaci_bot.Pipelines;
 using abaci_bot.Services;
 using Octokit.Webhooks.Events.PullRequest;
@@ -11,6 +12,14 @@ namespace abaci_bot.Modules;
 /// student intern contributions or general community contributions, excluding official staff.
 /// Reconciles its complete managed-label set to clear stale classifications.
 /// </summary>
+[ModuleDoc(
+    Slug = "user-contribution",
+    DisplayName = "Contributor Classification",
+    Summary = "Classifies student and external community contributions by commit author email.",
+    Triggers = ["pull_request.opened", "pull_request.synchronize", "pull_request.reopened", "pull_request.converted_to_draft", "pull_request.ready_for_review"],
+    Writes = ["labels"],
+    Permissions = ["Issues: read & write", "Pull requests: read", "Contents: read"],
+    DisplayOrder = 30)]
 public class UserContributionModule : IPullRequestModule
 {
     public string ModuleName => "UserContributionModule";

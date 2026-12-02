@@ -58,10 +58,11 @@
 
 ## Capabilities & Modules
 
+<!-- docs:begin capabilities -->
 | Module | Scope & Function | Documentation |
 |---|---|---|
 | **Workflow State** | Tracks review progression, WIP titles, draft states, and merge completion. | [`docs/modules/workflow-state.md`](docs/modules/workflow-state.md) |
-| **New PR Triage** | Tags newly opened PRs with `Status: New`; removes upon first human response. | [`docs/modules/workflow-state.md`](docs/modules/workflow-state.md#shiny-new-pr-governance-shinynewprmodule) |
+| **New PR Triage** | Tags newly opened PRs with `Status: New`; removes upon first human response. | [`docs/modules/workflow-state.md#shiny-new-pr-governance`](docs/modules/workflow-state.md#shiny-new-pr-governance) |
 | **Contributor Classification** | Classifies student and external community contributions by commit author email. | [`docs/modules/user-contribution.md`](docs/modules/user-contribution.md) |
 | **WIP Draft Guidance** | Posts and reconciles single-comment `> [!TIP]` reminders between `WIP` titles and draft state. | [`docs/modules/wip-draft.md`](docs/modules/wip-draft.md) |
 | **Target Stream** | Classifies release branches into `Target: Rolling` vs `Target: LTS`. | [`docs/modules/target-classification.md`](docs/modules/target-classification.md) |
@@ -78,6 +79,7 @@
 | **Milestone Automation** | Automatically tags merged PRs with release milestone `YYYY.MM`; creates missing milestones. | [`docs/modules/milestone-sync.md`](docs/modules/milestone-sync.md) |
 | **Conversation Guard** | Moderates PR discussions via `@<bot> lock`, `unlock`, `hide @user`, `archive` and locks inactive closed PRs. | [`docs/modules/conversation-guard.md`](docs/modules/conversation-guard.md) |
 | **Bot Control Plane** | Handles `@<bot> ignore`, `unignore`, `status`, and `lang` mention commands with persistent state. | [`docs/modules/bot-control-plane.md`](docs/modules/bot-control-plane.md) |
+<!-- docs:end capabilities -->
 
 ---
 

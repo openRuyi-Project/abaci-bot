@@ -13,8 +13,27 @@ namespace abaci_bot.Services;
 /// Dispatches candidate discovery across dual sources, controls rate limits and concurrency quotas,
 /// executes remote SPEC updates, performs failure backoff with 30-day cooldowns, and post-merge OBS checks.
 /// </summary>
+[ModuleDoc(
+    Slug = "package-update",
+    DisplayName = "Package Updates",
+    Summary = "Periodically checks upstream releases, rewrites specs, publishes PRs, and verifies post-merge OBS builds.",
+    OptionsSection = "PackageUpdate",
+    AdvancedDocPath = "../advanced/package-update-tuning.md",
+    Triggers = ["schedule (CheckIntervalHours)"],
+    Writes = ["branches", "pull requests", "issues", "comments", "labels"],
+    Permissions = ["Contents: read & write", "Pull requests: read & write", "Issues: read & write", "Actions: read"],
+    Kind = ModuleDocKind.Service,
+    DisplayOrder = 140)]
 public class PackageUpdateService : BackgroundService
 {
+    public static IReadOnlyCollection<string> ManagedLabels { get; } =
+    [
+        GitHubLabels.AutoUpdate,
+        GitHubLabels.AutoUpdateRust,
+        GitHubLabels.AutoUpdateBlocked,
+        GitHubLabels.StatusStaleExempt
+    ];
+
     private readonly IGitHubService _gitHubService;
     private readonly IEnumerable<IUpdateCandidateSource> _candidateSources;
     private readonly IEnumerable<ISpecVersionRewriter> _specRewriters;
@@ -591,7 +610,7 @@ public class PackageUpdateService : BackgroundService
         int failedActiveCount = 0;
         try
         {
-            var branchPrefix = !string.IsNullOrEmpty(_options.BranchPrefix) ? _options.BranchPrefix : "autoupdate/";
+            var branchPrefix = !string.IsNullOrWhiteSpace(_options.BranchPrefix) ? _options.BranchPrefix : "autoupdate/";
 
             // 1. Search open auto-update PRs by baseline label
             var labelPrs = await _gitHubService.SearchStaleCandidatesAsync(

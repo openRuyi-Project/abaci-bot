@@ -46,10 +46,12 @@ flowchart TD
 
 ## Module References
 
-Per-module pages live in [`modules/`](modules/). The canonical list with priorities,
-managed labels, and links to each page is maintained once in the root README:
+- User guides live in [`modules/`](modules/) (quick start, what you will see, basic options, troubleshooting).
+- Advanced operator guides live in [`advanced/`](advanced/) (`obs-verification.md`, `package-update-tuning.md`, `cve-scanning.md`).
+- Technical implementation details, state machines, and test suites live in [`internals/`](internals/).
+
+The canonical module list with links to each page is generated from `[ModuleDoc]` metadata into the root README:
 [Capabilities & Modules](../README.md#capabilities--modules).
 
-> Defaults and label values are owned by `Options/*.cs` and `Services/GitHubLabels.cs`.
-> The tables in these pages are references, not a second source of truth: contract tests
-> keep `appsettings.demo.jsonc` and `docs/labels.md` aligned with the code.
+> Defaults are owned by `Options/*.cs`, catalog metadata by `[ModuleDoc]`, and label constants by `Services/GitHubLabels.cs`.
+> Contract tests keep `appsettings.demo.jsonc`, `docs/labels.md`, `README.md`, and generated `docs:begin/end` regions aligned with the code.

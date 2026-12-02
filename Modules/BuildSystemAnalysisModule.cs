@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text.RegularExpressions;
 using abaci_bot.Contexts;
+using abaci_bot.Options;
 using abaci_bot.Pipelines;
 using abaci_bot.Services;
 using Microsoft.Extensions.Logging;
@@ -15,6 +16,14 @@ namespace abaci_bot.Modules;
 /// Inspects modified file paths to assign CI and build system (autotools, cmake, meson, etc.) labels.
 /// Reconciles its complete managed-label set to clear stale classifications.
 /// </summary>
+[ModuleDoc(
+    Slug = "build-system",
+    DisplayName = "Build System",
+    Summary = "Detects build tools in specs (`autotools`, `cmake`, `meson`, `rust`, etc.) and tags `CI`.",
+    Triggers = ["pull_request.opened", "pull_request.synchronize", "pull_request.reopened", "pull_request.converted_to_draft", "pull_request.ready_for_review"],
+    Writes = ["labels"],
+    Permissions = ["Issues: read & write", "Pull requests: read", "Contents: read"],
+    DisplayOrder = 80)]
 public partial class BuildSystemAnalysisModule : IPullRequestModule
 {
     private readonly ILogger<BuildSystemAnalysisModule>? _logger;

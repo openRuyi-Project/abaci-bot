@@ -19,6 +19,15 @@ namespace abaci_bot.Modules;
 /// assignment by change type or conditional CI triggering).
 /// </para>
 /// </summary>
+[ModuleDoc(
+    Slug = "change-type",
+    DisplayName = "Change Type",
+    Summary = "Classifies changes as `Type: Packaging`, `Documentation`, `Infrastructure`, `Frontend`.",
+    OptionsSection = "ChangeTypeClassification",
+    Triggers = ["pull_request.opened", "pull_request.synchronize", "pull_request.reopened", "pull_request.ready_for_review", "pull_request.converted_to_draft"],
+    Writes = ["labels"],
+    Permissions = ["Issues: read & write", "Pull requests: read"],
+    DisplayOrder = 70)]
 public class ChangeTypeClassificationModule : IPullRequestModule
 {
     private readonly List<IChangeTypeStrategy> _strategies;

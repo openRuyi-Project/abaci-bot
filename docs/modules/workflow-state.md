@@ -1,96 +1,57 @@
-# Workflow State Module
+# Workflow State
 
-Tracks pull request review lifecycle states, work-in-progress status, maintainer triage, and merge completion. Also covers `ShinyNewPrModule` for initial triage tagging.
+Automatically tracks PR review progression, draft/WIP status, merge completion, and new-PR triage labels.
 
----
+<!-- docs:begin at-a-glance -->
+| Item | Value |
+|---|---|
+| Triggers | `pull_request.opened`, `pull_request.synchronize`, `pull_request.reopened`, `pull_request.edited`, `pull_request.converted_to_draft`, `pull_request.ready_for_review`, `pull_request.closed`, `pull_request.labeled`, `pull_request.unlabeled`, `pull_request_review.submitted`, `issue_comment.created`, `pull_request_review_comment.created` |
+| Writes | labels |
+| Defaults | Always active (no configuration section) |
+| Permissions | Issues: read & write, Pull requests: read, Organization members: read |
+<!-- docs:end at-a-glance -->
 
-## 1. Purpose and Trigger Events
+## Quick start
 
-`WorkflowStateModule` ensures that every open pull request carries exactly one active workflow status label reflecting its development and review progression.
+1. Workflow tracking is always active and has no dedicated section in `appsettings.json`. `GitHubApp:TeamName` governs captain-driven transitions (`Workflow: In Review`, `Commits: Updated`), while `Status: New` is cleared automatically on the first human non-author review or comment.
+2. Ensure all `Workflow:*`, `Status: New`, and `Commits: Updated` labels exist in the target repository before enabling webhooks.
+3. Bot account detection for excluding automated reviews/comments from human transitions is configured globally via `BotDetection:Whitelist` (see [appsettings.demo.jsonc](../../appsettings.demo.jsonc)).
 
-### Trigger Events
-- `pull_request` (`opened`, `reopened`, `closed`, `ready_for_review`, `converted_to_draft`, `synchronize`, `labeled`, `unlabeled`)
-- `pull_request_review` (`submitted`)
-- `issue_comment` (`created`)
+## What you will see
 
----
+### Shiny New PR Governance
 
-## 2. Evaluation Logic and Workflow
+New PRs receive `Status: New` until the first human non-author review or comment.
 
-```mermaid
-flowchart TD
-    PR["Incoming PR Event"] --> Merged{"Is Merged?"}
-    Merged -- Yes --> Complete["Workflow: Complete"]
-    Merged -- No --> WIP{"Draft OR Title starts with WIP?"}
-    WIP -- Yes --> InDev["Workflow: In Dev"]
-    WIP -- No --> Blocked{"Rebuild Impact Blocked<br>OR Maintainer Block?"}
-    Blocked -- Yes --> IsBlocked["Workflow: Blocked"]
-    Blocked -- No --> Review{"Captain Comment OR Review?"}
-    Review -- Yes --> InReview["Workflow: In Review"]
-    Review -- No --> Ready["Workflow: Ready For Review"]
+<!-- docs:begin labels -->
+| Label | Mutex Group |
+|---|---|
+| `Workflow: In Dev` | Workflow |
+| `Workflow: Ready For Review` | Workflow |
+| `Workflow: In Review` | Workflow |
+| `Workflow: Complete` | Workflow |
+| `Commits: Updated` | Standalone |
+| `Status: New` | Attention Freshness |
+<!-- docs:end labels -->
+
+Related state labels: `Workflow: Blocked` (written by Rebuild Impact or maintainers; reacted to on `labeled`/`unlabeled`).
+
+```text
+Opened draft PR               -> Workflow: In Dev, Status: New
+Ready for review              -> Workflow: Ready For Review
+Non-author human responds     -> removes Status: New
+Captain comments or reviews   -> Workflow: In Review (also removes Status: New)
+Merged PR                     -> Workflow: Complete
 ```
 
-### Shiny New PR Governance (`ShinyNewPrModule`)
-- **Trigger**: When a PR is opened, `ShinyNewPrModule` applies `Status: New`.
-- **Removal**: Removed upon the first human review or comment from someone other than the author and automated bot accounts.
+## Troubleshooting
 
----
+| Symptom | Likely cause | Action |
+|---|---|---|
+| PR stays in `Workflow: In Dev` | Title starts with `WIP` or PR is still a draft | Mark PR ready for review and remove `WIP` prefix |
+| `Status: New` not removed | Only author or bot accounts have commented/reviewed | Wait for a non-author human review or comment (`GitHubApp:TeamName` governs `Workflow: In Review`, not `Status: New`) |
+| Labels fail to apply | Managed label missing from GitHub repository | Provision missing labels from [labels.md](../labels.md) |
 
-## 3. Managed Labels and Mutex Group
+## Internals
 
-### Workflow Lifecycle (Single-Choice Mutex)
-- `Workflow: In Dev`: Applied while PR is draft or carries a leading/bracketed `WIP` title marker (`WIP:`, `WIP-`, `WIP：`, `[WIP]`, `(WIP)` via `WipTitleHelper.IsWip`, excluding mid-title prose like `feat: add wip flag` and substrings like `SWIPE`).
-- `Workflow: Ready For Review`
-- `Workflow: In Review`
-- `Workflow: Blocked`
-- `Workflow: Complete`
-
-### Notification & Status Indicators
-- `Status: New`: Managed by `ShinyNewPrModule`.
-- `Commits: Updated`: Applied when new commits are pushed to a PR currently in `Workflow: Blocked`. Removed when a Captain responds.
-
----
-
-## 4. Configuration Options
-
-`WorkflowStateModule` operates using core repository metadata and `GitHubApp:TeamName`. `ShinyNewPrModule` uses `BotDetectionOptions`, `IBotIdentityProvider` (live App/PAT identity), and `PackageUpdate:BotLogin` (fallback when live identity is absent) to exclude automated bot activity from first-response triage removal.
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `GitHubApp:TeamName` | `string` | Required (no code default; example: `captains`) | Team slug whose members are recognized as repository maintainers / Captains. |
-| `BotDetection:Whitelist` | `string[]` | Six built-in accounts (see below) | List of account usernames ignored during first-response triage evaluations. |
-
-Default bot whitelist:
-`["github-actions", "github-actions[bot]", "abaci-bot", "abaci-bot[bot]", "dependabot", "dependabot[bot]"]`
-
-A deployment may add more accounts (for example an update bot) in its own `appsettings.json`; those additions are not code defaults.
-
----
-
-## 5. Failure Handling and Fallback Semantics
-
-- **Team Membership Lookup Failure**: `GitHubService.GetTeamMembersAsync` has no catch. An API error propagates out of the module, and `PullRequestPipeline` aborts the whole pipeline fail-fast for that event; no label writes are attempted.
-- **Fail-Fast Label Absence**: If any of the workflow labels do not exist on the target repository, the request aborts fail-fast to alert operators.
-
----
-
-## 6. Minimal Configuration Example
-
-```json
-{
-  "GitHubApp": {
-    "TeamName": "captains"
-  },
-  "BotDetection": {
-    "Whitelist": [ "github-actions[bot]", "abaci-bot[bot]" ]
-  }
-}
-```
-
----
-
-## 7. Relevant Test Suites
-
-- `tests/abaci-bot.Tests/PipelineAndModulesTests.cs`
-- `tests/abaci-bot.Tests/ShinyNewPrModuleTests.cs`
-- `tests/abaci-bot.Tests/GitHubWebhookProcessorTests.cs`
+Evaluation rules, shiny new PR triage (`#shiny-new-pr-governance`), and state transitions are documented in [internals/workflow-state.md](../internals/workflow-state.md).

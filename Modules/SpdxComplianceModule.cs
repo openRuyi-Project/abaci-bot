@@ -13,6 +13,15 @@ namespace abaci_bot.Modules;
 /// Governance module scanning RPM spec files for SPDX license compliance.
 /// Flags non-standard or missing license tags with Compliance: License Issue and warns in comments.
 /// </summary>
+[ModuleDoc(
+    Slug = "spdx-compliance",
+    DisplayName = "SPDX Compliance",
+    Summary = "Validates that spec `License:` headers conform to canonical SPDX identifiers.",
+    OptionsSection = "SpdxCompliance",
+    Triggers = ["pull_request.opened", "pull_request.synchronize", "pull_request.reopened", "pull_request.ready_for_review"],
+    Writes = ["labels", "comments"],
+    Permissions = ["Issues: read & write", "Pull requests: read", "Contents: read"],
+    DisplayOrder = 100)]
 public partial class SpdxComplianceModule : IPullRequestModule
 {
     private readonly ISpdxLicenseService _spdxService;
@@ -71,9 +80,14 @@ public partial class SpdxComplianceModule : IPullRequestModule
         var verifiedSpecCount = 0;
         var stateLock = new object();
 
+        ArgumentOutOfRangeException.ThrowIfLessThan(
+            _options.MaxDegreeOfParallelism,
+            1,
+            nameof(SpdxComplianceOptions.MaxDegreeOfParallelism));
+
         var parallelOptions = new ParallelOptions
         {
-            MaxDegreeOfParallelism = _options.MaxDegreeOfParallelism > 0 ? _options.MaxDegreeOfParallelism : 8,
+            MaxDegreeOfParallelism = _options.MaxDegreeOfParallelism,
             CancellationToken = cancellationToken
         };
 

@@ -458,6 +458,82 @@ public class PullRequestPipelineCommentTests
     }
 
     [Fact]
+    public void AddPendingComment_BodyContainingRebuildGateMarker_IsNormalizedToRebuildGate()
+    {
+        var ctx = CreateContext();
+
+        ctx.AddPendingComment($"gate body\n\n{GovernanceCommentFormatter.RebuildGateCommentMarker}");
+        ctx.AddPendingComment("plain body");
+        ctx.AddPendingComment("explicit", isRebuildGate: true);
+
+        Assert.True(ctx.PendingComments[0].IsRebuildGate);
+        Assert.False(ctx.PendingComments[1].IsRebuildGate);
+        Assert.True(ctx.PendingComments[2].IsRebuildGate);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_NoticeCommentListFetchFails_AttemptsRemoteFetchOnlyOncePerFlush()
+    {
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>())
+            .Returns<Task<IReadOnlyList<IssueComment>>>(_ => throw new InvalidOperationException("list failed"));
+
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(10);
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(ci =>
+            {
+                var ctx = ci.Arg<PullRequestContext>();
+                ctx.PendingNotices.Add(new NoticeIntent("<!-- abaci-bot:notice-a -->", "Notice A\n\n<!-- abaci-bot:notice-a -->"));
+                ctx.PendingNotices.Add(new NoticeIntent("<!-- abaci-bot:notice-b -->", "Notice B\n\n<!-- abaci-bot:notice-b -->"));
+            });
+
+        var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub, botIdentity: botIdentity);
+        var context = CreateContext();
+
+        var thrown = await Assert.ThrowsAnyAsync<Exception>(() =>
+            pipeline.ExecuteAsync(context, CancellationToken.None));
+        Assert.Equal("CommentPostingTransientException", thrown.GetType().Name);
+
+        await _gitHub.Received(1).GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>());
+        await _gitHub.DidNotReceive().CreateCommentAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_NoticeCommentListNonRetriableFailure_SkipsSubsequentNoticesWithoutCreating()
+    {
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var forbiddenResp = Substitute.For<IResponse>();
+        forbiddenResp.StatusCode.Returns(HttpStatusCode.Forbidden);
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>())
+            .Returns<Task<IReadOnlyList<IssueComment>>>(_ => throw new ForbiddenException(forbiddenResp));
+
+        var module = Substitute.For<IPullRequestModule>();
+        module.Priority.Returns(10);
+        module.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        module.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(ci =>
+            {
+                var ctx = ci.Arg<PullRequestContext>();
+                ctx.PendingNotices.Add(new NoticeIntent("<!-- abaci-bot:notice-a -->", "Notice A\n\n<!-- abaci-bot:notice-a -->"));
+                ctx.PendingNotices.Add(new NoticeIntent("<!-- abaci-bot:notice-b -->", "Notice B\n\n<!-- abaci-bot:notice-b -->"));
+            });
+
+        var pipeline = new PullRequestPipeline(new[] { module }, _mutexEngine, _gitHub, botIdentity: botIdentity);
+        var context = CreateContext();
+
+        await pipeline.ExecuteAsync(context, CancellationToken.None);
+
+        await _gitHub.Received(1).GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>());
+        await _gitHub.DidNotReceive().CreateCommentAsync(
+            Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
     public async Task ExecuteAsync_NonGateCommentCreateFailsOnceThenSucceeds_RetriesInline()
     {
         var module = Substitute.For<IPullRequestModule>();
@@ -505,7 +581,7 @@ public class PullRequestPipelineCommentTests
             {
                 var ctx = ci.Arg<PullRequestContext>();
                 ctx.LabelsToAdd.Add(GitHubLabels.WorkflowBlocked);
-                ctx.AddPendingComment($"> [!IMPORTANT]\n> Hold\n{GovernanceCommentFormatter.RebuildGateCommentMarker}", includeGeneralDocs: true);
+                ctx.AddPendingComment($"> [!IMPORTANT]\n> Hold\n{GovernanceCommentFormatter.RebuildGateCommentMarker}", includeGeneralDocs: true, isRebuildGate: true);
             });
 
         _gitHub.CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>())
@@ -541,7 +617,7 @@ public class PullRequestPipelineCommentTests
             {
                 var ctx = ci.Arg<PullRequestContext>();
                 ctx.LabelsToAdd.Add(GitHubLabels.WorkflowBlocked);
-                ctx.AddPendingComment($"> [!IMPORTANT]\n> Hold\n{GovernanceCommentFormatter.RebuildGateCommentMarker}", includeGeneralDocs: true);
+                ctx.AddPendingComment($"> [!IMPORTANT]\n> Hold\n{GovernanceCommentFormatter.RebuildGateCommentMarker}", includeGeneralDocs: true, isRebuildGate: true);
             });
 
         var resp = Substitute.For<IResponse>();
@@ -626,7 +702,7 @@ public class PullRequestPipelineCommentTests
             {
                 var ctx = ci.Arg<PullRequestContext>();
                 ctx.LabelsToAdd.Add(GitHubLabels.WorkflowBlocked);
-                ctx.AddPendingComment($"> [!IMPORTANT]\n> Hold\n{GovernanceCommentFormatter.RebuildGateCommentMarker}", includeGeneralDocs: true);
+                ctx.AddPendingComment($"> [!IMPORTANT]\n> Hold\n{GovernanceCommentFormatter.RebuildGateCommentMarker}", includeGeneralDocs: true, isRebuildGate: true);
             });
 
         var postedBodies = new List<string>();
@@ -792,7 +868,7 @@ public class PullRequestPipelineCommentTests
                     return;
                 }
 
-                ctx.AddPendingComment($"> [!IMPORTANT]\n> Hold\n{GovernanceCommentFormatter.RebuildGateCommentMarker}", includeGeneralDocs: true);
+                ctx.AddPendingComment($"> [!IMPORTANT]\n> Hold\n{GovernanceCommentFormatter.RebuildGateCommentMarker}", includeGeneralDocs: true, isRebuildGate: true);
             });
 
         var createCalls = 0;
@@ -1515,6 +1591,257 @@ public class PullRequestPipelineCommentTests
         Assert.Equal(HttpStatusCode.ServiceUnavailable, inner.StatusCode);
 
         await _gitHub.Received(1).SetIssueMilestoneAsync("openRuyi-Project", "openRuyi", 77, 88, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task FlushPendingNotices_WhenSecondNoticeFailsTransiently_RetryDoesNotDuplicateFirstNotice()
+    {
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        botIdentity.IsPatMode.Returns(false);
+
+        var noticeModule = Substitute.For<IPullRequestModule>();
+        noticeModule.Priority.Returns(60);
+        noticeModule.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        noticeModule.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(ci =>
+            {
+                var ctx = ci.Arg<PullRequestContext>();
+                ctx.PendingNotices.Add(new NoticeIntent("<!-- notice:first -->", ExistingCommentId: null, Body: "First notice\n<!-- notice:first -->"));
+                ctx.PendingNotices.Add(new NoticeIntent("<!-- notice:second -->", ExistingCommentId: null, Body: "Second notice\n<!-- notice:second -->"));
+            });
+
+        var createCalls = new List<string>();
+        _gitHub.CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                var body = ci.ArgAt<string>(3);
+                createCalls.Add(body);
+                if (body.Contains("<!-- notice:second -->", StringComparison.Ordinal) &&
+                    createCalls.Count(b => b.Contains("<!-- notice:second -->", StringComparison.Ordinal)) == 1)
+                {
+                    throw new HttpRequestException("503", null, HttpStatusCode.ServiceUnavailable);
+                }
+                return Task.CompletedTask;
+            });
+
+        var botUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(botUser, "abaci-bot[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botUser, AccountType.Bot);
+        var postedFirst = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(postedFirst, 701L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(postedFirst, botUser);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(postedFirst, "First notice\n<!-- notice:first -->");
+
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>())
+            .Returns(Array.Empty<IssueComment>(), new[] { postedFirst });
+
+        var pipeline = new PullRequestPipeline(
+            new[] { noticeModule },
+            _mutexEngine,
+            _gitHub,
+            botIdentity: botIdentity);
+
+        var thrown = await Assert.ThrowsAnyAsync<Exception>(() => pipeline.ExecuteAsync(CreateContext("sha-notice-retry"), CancellationToken.None));
+        Assert.Equal("CommentPostingTransientException", thrown.GetType().Name);
+
+        await pipeline.ExecuteAsync(CreateContext("sha-notice-retry"), CancellationToken.None);
+
+        Assert.Equal(1, createCalls.Count(b => b.Contains("<!-- notice:first -->", StringComparison.Ordinal)));
+        Assert.Equal(2, createCalls.Count(b => b.Contains("<!-- notice:second -->", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_NoticeCancelledAfterLabelWrite_PropagatesWithoutLabelRecovery()
+    {
+        using var cts = new CancellationTokenSource();
+        var mod = Substitute.For<IPullRequestModule>();
+        mod.Priority.Returns(60);
+        mod.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        mod.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(ci =>
+            {
+                var ctx = ci.Arg<PullRequestContext>();
+                ctx.LabelsToAdd.Add(GitHubLabels.WorkflowInDev);
+                ctx.PendingNotices.Add(new NoticeIntent("<!-- notice:cancel -->", ExistingCommentId: null, Body: "Cancel notice"));
+            });
+
+        _gitHub.CreateCommentAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            });
+
+        var pipeline = new PullRequestPipeline(new[] { mod }, _mutexEngine, _gitHub);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pipeline.ExecuteAsync(CreateContext("sha-notice-cancel"), cts.Token));
+        await _gitHub.Received(1).AddLabelsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<string[]>(), Arg.Any<CancellationToken>());
+        await _gitHub.DidNotReceive().RemoveLabelAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_DefaultMilestoneTimeout_UsesTenSecondsAndDistinctLinkedToken()
+    {
+        var mod = Substitute.For<IPullRequestModule>();
+        mod.Priority.Returns(60);
+        mod.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        mod.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(ci => ci.Arg<PullRequestContext>().TargetMilestone = 99);
+
+        using var callerCts = new CancellationTokenSource();
+        CancellationToken capturedToken = default;
+        _gitHub.SetIssueMilestoneAsync("openRuyi-Project", "openRuyi", 77, 99, Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                capturedToken = ci.ArgAt<CancellationToken>(4);
+                return Task.CompletedTask;
+            });
+
+        Assert.Equal(TimeSpan.FromSeconds(10), PullRequestPipeline.DefaultMilestoneTimeout);
+        var pipeline = new PullRequestPipeline(new[] { mod }, _mutexEngine, _gitHub);
+        await pipeline.ExecuteAsync(CreateContext("sha-ms-token"), callerCts.Token);
+
+        Assert.True(capturedToken.CanBeCanceled);
+        Assert.NotEqual(callerCts.Token, capturedToken);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_RebuildGateCountChangedOnNewHeadSha_CreatesNewCommentWithoutOverwritingPriorSha()
+    {
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        botIdentity.IsPatMode.Returns(false);
+
+        var formatter = new GovernanceCommentFormatter();
+        var priorAdvisory = formatter.FormatRebuildGateBlocked(["glibc"], 1500, 1001, "Rolling");
+        var updatedAdvisory = formatter.FormatRebuildGateBlocked(["glibc"], 2200, 1001, "Rolling");
+
+        var botUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(botUser, "abaci-bot[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botUser, AccountType.Bot);
+        var priorShaComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(priorShaComment, 809L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(priorShaComment, botUser);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(
+            priorShaComment,
+            $"CVE-2024-0001\n\n---\n\n{priorAdvisory}\n<!-- abaci-bot:review-notes:sha:sha-old:pr:oldhash -->");
+
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>())
+            .Returns(new[] { priorShaComment });
+
+        var mod = Substitute.For<IPullRequestModule>();
+        mod.Priority.Returns(80);
+        mod.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        mod.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(ci => ci.Arg<PullRequestContext>().AddPendingComment(updatedAdvisory, isRebuildGate: true));
+
+        var pipeline = new PullRequestPipeline(new[] { mod }, _mutexEngine, _gitHub, botIdentity: botIdentity);
+        await pipeline.ExecuteAsync(CreateContext("sha-new"), CancellationToken.None);
+
+        await _gitHub.DidNotReceive().UpdateCommentAsync(
+            Arg.Any<string>(),
+            Arg.Any<string>(),
+            Arg.Any<long>(),
+            Arg.Any<string>(),
+            Arg.Any<CancellationToken>());
+        await _gitHub.Received(1).CreateCommentAsync(
+            "openRuyi-Project",
+            "openRuyi",
+            77,
+            Arg.Is<string>(b => b.Contains("**2200**", StringComparison.Ordinal)),
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_RebuildGateCountChangedOnSameShaMultiSection_DoesNotOverwriteOtherSections()
+    {
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        botIdentity.IsPatMode.Returns(false);
+
+        var formatter = new GovernanceCommentFormatter();
+        var priorAdvisory = formatter.FormatRebuildGateBlocked(["glibc"], 1500, 1001, "Rolling");
+        var updatedAdvisory = formatter.FormatRebuildGateBlocked(["glibc"], 2200, 1001, "Rolling");
+
+        var botUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(botUser, "abaci-bot[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botUser, AccountType.Bot);
+        var multiSectionComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(multiSectionComment, 810L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(multiSectionComment, botUser);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(
+            multiSectionComment,
+            $"CVE-2024-0001\n\n{priorAdvisory}\n<!-- abaci-bot:review-notes:sha:sha-same:pr:oldhash -->");
+
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>())
+            .Returns(new[] { multiSectionComment });
+
+        var mod = Substitute.For<IPullRequestModule>();
+        mod.Priority.Returns(80);
+        mod.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        mod.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(ci => ci.Arg<PullRequestContext>().AddPendingComment(updatedAdvisory, isRebuildGate: true));
+
+        var pipeline = new PullRequestPipeline(new[] { mod }, _mutexEngine, _gitHub, botIdentity: botIdentity);
+        await pipeline.ExecuteAsync(CreateContext("sha-same"), CancellationToken.None);
+
+        await _gitHub.DidNotReceive().UpdateCommentAsync(
+            Arg.Any<string>(),
+            Arg.Any<string>(),
+            Arg.Any<long>(),
+            Arg.Any<string>(),
+            Arg.Any<CancellationToken>());
+        await _gitHub.Received(1).CreateCommentAsync(
+            "openRuyi-Project",
+            "openRuyi",
+            77,
+            Arg.Is<string>(b => b.Contains("**2200**", StringComparison.Ordinal)),
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task FlushPendingNotices_InjectedMarkerInsideConsolidatedReviewComment_DoesNotOverwriteReviewComment()
+    {
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        botIdentity.IsPatMode.Returns(false);
+
+        var botUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(botUser, "abaci-bot[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botUser, AccountType.Bot);
+        var reviewComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(reviewComment, 811L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(reviewComment, botUser);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(
+            reviewComment,
+            $"SPDX declared `GPL-3.0 {GovernanceCommentFormatter.WipDraftTipMarker}`\n\n<!-- abaci-bot:review-notes:sha:sha-inj:pr:abc123 -->");
+
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 77, Arg.Any<CancellationToken>())
+            .Returns(new[] { reviewComment });
+
+        var noticeMod = Substitute.For<IPullRequestModule>();
+        noticeMod.Priority.Returns(60);
+        noticeMod.ShouldProcess(Arg.Any<PullRequestContext>()).Returns(true);
+        noticeMod.When(m => m.ProcessAsync(Arg.Any<PullRequestContext>(), Arg.Any<CancellationToken>()))
+            .Do(ci => ci.Arg<PullRequestContext>().PendingNotices.Add(
+                new NoticeIntent(GovernanceCommentFormatter.WipDraftTipMarker, ExistingCommentId: null, Body: $"WIP tip\n\n{GovernanceCommentFormatter.WipDraftTipMarker}")));
+
+        var pipeline = new PullRequestPipeline(new[] { noticeMod }, _mutexEngine, _gitHub, botIdentity: botIdentity);
+        await pipeline.ExecuteAsync(CreateContext("sha-inj"), CancellationToken.None);
+
+        await _gitHub.DidNotReceive().UpdateCommentAsync(
+            Arg.Any<string>(),
+            Arg.Any<string>(),
+            811L,
+            Arg.Any<string>(),
+            Arg.Any<CancellationToken>());
+        await _gitHub.Received(1).CreateCommentAsync(
+            "openRuyi-Project",
+            "openRuyi",
+            77,
+            Arg.Is<string>(b => b.EndsWith(GovernanceCommentFormatter.WipDraftTipMarker, StringComparison.Ordinal)),
+            Arg.Any<CancellationToken>());
     }
 
     private sealed class MutableTimeProvider : TimeProvider

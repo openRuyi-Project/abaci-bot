@@ -1,4 +1,5 @@
 using abaci_bot.Contexts;
+using abaci_bot.Options;
 using abaci_bot.Pipelines;
 using abaci_bot.Services;
 using Microsoft.Extensions.Logging;
@@ -11,6 +12,15 @@ namespace abaci_bot.Modules;
 /// Handles package-level commands (<c>@&lt;bot&gt; ignore</c>, <c>unignore</c>, <c>status</c>)
 /// and user language preference commands (<c>@&lt;bot&gt; lang</c>).
 /// </summary>
+[ModuleDoc(
+    Slug = "bot-control-plane",
+    DisplayName = "Bot Control Plane",
+    Summary = "Handles `@<bot> ignore`, `unignore`, `status`, and `lang` mention commands with persistent state.",
+    OptionsSection = "BotState",
+    Triggers = ["issue_comment.created"],
+    Writes = ["comments", "bot-state.json"],
+    Permissions = ["Issues: read & write", "Metadata: read"],
+    DisplayOrder = 180)]
 public class BotControlPlaneModule : IPullRequestModule
 {
     private readonly IBotIdentityProvider _botIdentity;

@@ -238,6 +238,23 @@ public class SpdxComplianceModuleTests
     }
 
     [Fact]
+    public async Task ProcessAsync_NonPositiveMaxDegreeOfParallelism_ThrowsArgumentOutOfRangeException()
+    {
+        var service = CreateService();
+        var options = Microsoft.Extensions.Options.Options.Create(new SpdxComplianceOptions { MaxDegreeOfParallelism = 0 });
+        var module = new SpdxComplianceModule(service, options);
+
+        var file = CreateFile("SPECS/pkg/pkg.spec");
+        var context = CreateContext(new[] { file });
+
+        var ex = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => module.ProcessAsync(context, CancellationToken.None));
+
+        Assert.Equal(nameof(SpdxComplianceOptions.MaxDegreeOfParallelism), ex.ParamName);
+        Assert.Contains("must be greater than or equal to", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void SpdxLicenseService_EmbeddedLicensesDictionary_LoadsComprehensiveLicenses()
     {
         var service = CreateService(allowLegacy: false);

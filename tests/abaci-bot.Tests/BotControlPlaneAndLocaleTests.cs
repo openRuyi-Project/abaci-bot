@@ -41,6 +41,31 @@ public class BotControlPlaneAndLocaleTests
         Assert.False(BotCommandParser.TryParse(body, botLogin, out _));
     }
 
+    [Theory]
+    [InlineData("en", true)]
+    [InlineData("zh", true)]
+    [InlineData("en-US", true)]
+    [InlineData("zh-CN", true)]
+    [InlineData("zh-Hans", true)]
+    [InlineData("en-u-ca-gregory", true)]
+    [InlineData("zh-u-nu-hanidec", true)]
+    [InlineData("en-x-foo", true)]
+    [InlineData("en-x-a", true)]
+    [InlineData("zh-x-7", true)]
+    [InlineData("en-x-a-b", true)]
+    [InlineData("en-1", false)]
+    [InlineData("en-a", false)]
+    [InlineData("en-x", false)]
+    [InlineData("en-u-x", false)]
+    [InlineData("zh-*", false)]
+    [InlineData("en-", false)]
+    [InlineData("en-us-", false)]
+    [InlineData("fr-FR", false)]
+    public void BotStateOptionsValidator_IsSupportedLocale_ValidatesBcp47Subtags(string locale, bool expected)
+    {
+        Assert.Equal(expected, BotStateOptionsValidator.IsSupportedLocale(locale));
+    }
+
     [Fact]
     public void JsonBotStateStore_PersistsIgnoresFailuresAndLocalesAcrossInstances()
     {
@@ -151,6 +176,70 @@ public class BotControlPlaneAndLocaleTests
             Assert.Equal("zh", resolver.ResolveForBotPullRequest("org", "forced-zh"));
             Assert.Equal("zh", resolver.ResolveForBotPullRequest("org", "default-zh"));
             Assert.Equal("en", resolver.ResolveForBotPullRequest("org", "other"));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task BotControlPlaneService_IgnoreAndStatus_NeutralizeHtmlCommentMarkersInReason()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"cp-test-{Guid.NewGuid():N}");
+        try
+        {
+            var stateOpts = Microsoft.Extensions.Options.Options.Create(new BotStateOptions
+            {
+                StateDirectory = tempDir,
+                DefaultLocale = "en"
+            });
+            using var store = new JsonBotStateStore(stateOpts);
+            var localeResolver = new LocaleResolver(stateOpts, store);
+            var pkgOpts = Microsoft.Extensions.Options.Options.Create(new PackageUpdateOptions());
+
+            var gitHub = Substitute.For<IGitHubService>();
+            var perm = Substitute.For<IRepositoryPermissionService>();
+            perm.GetUserPermissionAsync("org", "repo", "maintainer", Arg.Any<CancellationToken>())
+                .Returns(RepositoryAccessLevel.Maintain);
+
+            var service = new BotControlPlaneService(gitHub, perm, store, localeResolver, pkgOpts);
+            var context = new PullRequestContext(
+                gitHubService: gitHub,
+                teamName: "captains",
+                headers: null,
+                eventType: PullRequestEventType.IssueComment,
+                owner: "org",
+                repo: "repo",
+                prNumber: 10,
+                headSha: "sha",
+                baseBranch: "main",
+                isDraft: false,
+                isMerged: false,
+                title: "test",
+                body: "@abaci-bot ignore dnf5",
+                senderLogin: "maintainer",
+                authorLogin: "maintainer",
+                action: "created",
+                existingLabels: Array.Empty<string>(),
+                commentAction: IssueCommentAction.Created);
+
+            const string injected = "<!-- abaci-bot:rebuild-gate -->";
+            await service.HandleCommandAsync(context, "abaci-bot", new ParsedBotCommand("ignore", $"dnf5 {injected}"), "maintainer");
+            await service.HandleCommandAsync(context, "abaci-bot", new ParsedBotCommand("status", "dnf5"), "maintainer");
+
+            var bodies = gitHub.ReceivedCalls()
+                .Where(c => c.GetMethodInfo().Name == nameof(IGitHubService.CreateCommentAsync))
+                .Select(c => (string)c.GetArguments()[3]!)
+                .ToList();
+
+            Assert.True(bodies.Count >= 2);
+            Assert.All(bodies, b => Assert.DoesNotContain("<!--", b, StringComparison.Ordinal));
+            Assert.Contains(bodies, b => b.Contains("&lt;!-- abaci-bot:rebuild-gate --&gt;", StringComparison.Ordinal));
+            Assert.Equal(injected, store.GetIgnoredPackage("org", "repo", "dnf5")?.Reason);
         }
         finally
         {
