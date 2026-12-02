@@ -18,7 +18,7 @@ public class ConversationGuardOptions
     public bool DryRun { get; set; } = true;
 
     [ConfigField(
-        Description = "Repository whitelist eligible for conversation guard moderation and inactive lock sweeps.",
+        Description = "Repository allowlist eligible for conversation guard moderation and inactive lock sweeps.",
         Format = "array of \"owner/repo\" strings",
         EmptyBehavior = "conversation moderation is disabled globally across all repositories.",
         Example = "[\"openRuyi-Project/openRuyi\"]")]

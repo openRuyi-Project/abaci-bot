@@ -18,7 +18,6 @@ namespace abaci_bot.Services;
     DisplayName = "Package Updates",
     Summary = "Periodically checks upstream releases, rewrites specs, publishes PRs, and verifies post-merge OBS builds.",
     OptionsSection = "PackageUpdate",
-    AdvancedDocPath = "../advanced/package-update-tuning.md",
     Triggers = ["schedule (CheckIntervalHours)"],
     Writes = ["branches", "pull requests", "issues", "comments", "labels"],
     Permissions = ["Contents: read & write", "Pull requests: read & write", "Issues: read & write", "Actions: read"],
