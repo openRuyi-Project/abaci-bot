@@ -94,13 +94,11 @@ builder.Services.Configure<BotDetectionOptions>(config.GetSection("BotDetection"
 builder.Services.AddOptions<SpdxComplianceOptions>()
     .Bind(config.GetSection("SpdxCompliance"))
     .ValidateOnStart();
-builder.Services.AddSingleton<Microsoft.Extensions.Options.IValidateOptions<SpdxComplianceOptions>>(_ =>
-    new DocumentationLinksOptionsValidator<SpdxComplianceOptions>(o => o.DocumentationLinks));
+builder.Services.AddSingleton<Microsoft.Extensions.Options.IValidateOptions<SpdxComplianceOptions>, SpdxComplianceOptionsValidator>();
 builder.Services.AddOptions<CveSecurityOptions>()
     .Bind(config.GetSection("CveSecurity"))
     .ValidateOnStart();
-builder.Services.AddSingleton<Microsoft.Extensions.Options.IValidateOptions<CveSecurityOptions>>(_ =>
-    new DocumentationLinksOptionsValidator<CveSecurityOptions>(o => o.DocumentationLinks));
+builder.Services.AddSingleton<Microsoft.Extensions.Options.IValidateOptions<CveSecurityOptions>, CveSecurityOptionsValidator>();
 builder.Services.AddOptions<RebuildImpactOptions>()
     .Bind(config.GetSection("RebuildImpact"))
     .ValidateOnStart();

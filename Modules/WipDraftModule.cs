@@ -13,6 +13,15 @@ namespace abaci_bot.Modules;
 /// Pull request reminder module (Priority: 22) that maintains a single idempotent
 /// <c>&gt; [!TIP]</c> comment encouraging contributors to keep WIP titles and draft state aligned.
 /// </summary>
+[ModuleDoc(
+    Slug = "wip-draft",
+    DisplayName = "WIP Draft Guidance",
+    Summary = "Posts and reconciles single-comment `> [!TIP]` reminders between `WIP` titles and draft state.",
+    OptionsSection = "WipDraft",
+    Triggers = ["pull_request.opened", "pull_request.reopened", "pull_request.edited", "pull_request.synchronize", "pull_request.converted_to_draft", "pull_request.ready_for_review", "pull_request.closed"],
+    Writes = ["comments"],
+    Permissions = ["Issues: read & write", "Pull requests: read"],
+    DisplayOrder = 40)]
 public class WipDraftModule : IPullRequestModule
 {
     private readonly WipDraftOptions _options;

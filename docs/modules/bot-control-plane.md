@@ -1,57 +1,71 @@
-# Bot Control Plane (`BotControlPlaneModule`)
+# Bot Control Plane
 
-**Priority:** `96` (`issue_comment.created`)
+Handles `@<bot>` control commands (`ignore`, `unignore`, `status`, `lang`) with persistent state in `bot-state.json`.
 
-`BotControlPlaneModule` is always registered in the webhook pipeline (it has no `Enabled` or `DryRun` toggle) and activates only when addressed via GitHub `@<bot>` mention commands (`ignore`, `unignore`, `status`, `lang`) using the bot's live GitHub handle (resolved automatically from the GitHub API via `BotPat` or GitHub App slug). Mutating commands (`ignore` / `unignore`) verify `triage`+ collaborator permission via `IRepositoryPermissionService`, requiring only mandatory `Metadata: Read-only` on the GitHub App (or `push+` plus organization/repo scopes when `PackageUpdate:BotPat` is configured).
+<!-- docs:begin at-a-glance -->
+| Item | Value |
+|---|---|
+| Triggers | `issue_comment.created` |
+| Writes | comments, bot-state.json |
+| Defaults | Section `BotState` |
+| Permissions | Issues: read & write, Metadata: read |
+<!-- docs:end at-a-glance -->
 
----
+## Quick start
 
-## 1. Supported Mention Commands
+1. Configure `BotState:StateDirectory` in `appsettings.json` pointing to a writable persistent directory (`uid 1654` in Docker).
+2. Mention `@<bot> status` on any PR to verify command recognition and state readout (permission enforcement applies to `ignore`/`unignore` commands).
 
-| Command | Allowed Callers | Behavior |
+```json
+{
+  "BotState": {
+    "StateDirectory": "/state",
+    "DefaultLocale": "en"
+  }
+}
+```
+
+## Everyday tasks
+
+- `@<bot> ignore <package> [reason]` — pause automated package updates for `<package>` (collaborators `triage`+).
+- `@<bot> unignore <package>` — resume automated package updates for `<package>` (collaborators `triage`+).
+- `@<bot> status [package]` — report runtime ignore status, `#!NoAutoUpdate`, cooldowns, and open `Auto-Update: Blocked` issues.
+- `@<bot> lang <en|zh|reset>` — set or clear your personal reply language preference.
+
+## What you will see
+
+```text
+@abaci-bot ignore curl pinned for ABI freeze -> @maintainer Package `curl` is now ignored for automated updates (reason: pinned for ABI freeze). Reply with `@abaci-bot unignore curl` to resume.
+@abaci-bot status curl                       -> @maintainer Auto-update status for `curl`:
+                                                - **Runtime ignore**: Yes (set by @maintainer at <time>, reason: pinned for ABI freeze)
+                                                - **SPEC `#!NoAutoUpdate`**: No
+                                                - **Failure cooldown**: None
+```
+
+## Configuration
+
+<!-- docs:begin configuration-basic -->
+| Option | Type | Default | Range / Allowed | Description |
+|---|---|---|---|---|
+| `BotState:StateDirectory` | `string` | `""` | — | Absolute local directory path for persisting bot-state.json and default lookout-first-seen.json (relative paths fail startup validation). Empty/zero: resolves LocalApplicationData/abaci-bot -> $XDG_DATA_HOME/abaci-bot -> $HOME/.local/share/abaci-bot (skipped when HOME="/") -> <temp>/abaci-bot-state (with warning). |
+| `BotState:LocaleRetentionDays` | `int` | `180` | 1..3650 days | Retention period for user language preferences before inactive entries are pruned. |
+| `BotState:DefaultLocale` | `string` | `"en"` | "en", "zh", and "en-*" / "zh-*" locale tags (normalized on validation) | Global fallback locale used when neither repository policy nor user preference is set. Empty/zero: empty or unrecognized values fail startup validation. |
+| `BotState:RepositoryForcedLocales` | `map` | `{}` | map values: "en", "zh", or "en-*" / "zh-*" locale tag | Per-repository forced locales disabling user language overrides for matched repositories. Empty/zero: no repositories force a global language; users may select their preferred language. |
+| `BotState:RepositoryDefaultLocales` | `map` | `{}` | map values: "en", "zh", or "en-*" / "zh-*" locale tag | Per-repository default locales applied when a user has no personal preference. Empty/zero: repositories fall back to DefaultLocale. |
+| `BotState:EphemeralReplyDeleteMinutes` | `int` | `5` | 0..1440 minutes | Delay before ephemeral bot usage and rejection replies are cleaned up. Empty/zero: 0 disables automatic cleanup of ephemeral replies. |
+| `BotState:EphemeralReplyAction` | `enum` | `Delete` | "Delete" (deletes via REST API) or "Minimize" (folds as OUTDATED via GraphQL API) | Cleanup action executed when an ephemeral bot reply exceeds EphemeralReplyDeleteMinutes. |
+| `BotState:GeneralDocumentationLinks` | `object[]` | `[]` | — | General documentation links rendered once in consolidated PR governance review comment footers when at least one triggered review finding requests general contribution guidance. Empty/zero: no general contribution links are appended to consolidated review comment footers. |
+<!-- docs:end configuration-basic -->
+
+See [appsettings.demo.jsonc](../../appsettings.demo.jsonc) for the complete reference with defaults and bounds.
+
+## Troubleshooting
+
+| Symptom | Likely cause | Action |
 |---|---|---|
-| `@<bot> ignore <package> [reason]` | Collaborators (`triage`+) | Persists a runtime ignore entry for `<package>` in `bot-state.json` (`owner/repo`). `PackageUpdateService` skips the package on subsequent sweeps without requiring a spec commit. |
-| `@<bot> unignore <package>` | Collaborators (`triage`+) | Removes `<package>` from the runtime ignore list in `bot-state.json` so automated updates can resume. |
-| `@<bot> status [package]` | Any commenter | Reports runtime ignore status, in-spec `#!NoAutoUpdate` directive status, persistent CI failure cooldown, OBS post-merge fallback cooldown (`ObsBlockedUntil`), and any open `Auto-Update: Blocked` tracking issue (`#<N>`). When `<package>` is omitted on an `autoupdate/<pkg>` PR, the package name is inferred from the head branch; otherwise lists all runtime-ignored packages in the repository. |
-| `@<bot> lang <en\|zh\|reset>` | Any commenter (unless disabled by `RepositoryForcedLocales`) | Sets or clears the caller's personal response language preference (`en` or `zh`). Disabled when the repository configures `BotState:RepositoryForcedLocales`. |
+| State lost across restarts | `StateDirectory` is not on a persistent volume | Mount `/state` and point `StateDirectory` there |
+| Command unauthorized | Sender lacks repository `triage`+ permission | Verify collaborator/team `triage`+ role and `Metadata: Read-only` permission |
 
----
+## Internals
 
-## 2. Language Resolution & Retention Policy
-
-- **Direct command replies** (`@<bot> ...` responses in `BotControlPlaneService` and `ConversationGuardService`) resolve the locale for the **command caller (`senderLogin`)**:
-  1. `BotState:RepositoryForcedLocales["owner/repo"]` (if set, disables `@<bot> lang`)
-  2. Caller preference (`UserLocales[senderLogin]` in `bot-state.json`)
-  3. `BotState:RepositoryDefaultLocales["owner/repo"]`
-  4. `BotState:DefaultLocale` (default: `"en"`)
-- **PR-level governance review comments** (`PullRequestPipeline` consolidated reports) resolve the locale for the **PR author (`AuthorLogin`)** using the same precedence chain.
-- **Autonomous bot pull requests** (`PackageUpdateService`) resolve `RepositoryForcedLocales -> RepositoryDefaultLocales -> DefaultLocale` without mixing languages.
-- **Retention**: Inactive user language preferences older than `BotState:LocaleRetentionDays` (default: `180` days) are pruned automatically on startup (`JsonBotStateStore` initialization) and whenever preferences are updated.
-
----
-
-## 3. Unified State Storage & Configuration (`BotState`)
-
-Configured under the `BotState` JSON section:
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `StateDirectory` | `string` | `""` | Absolute directory path storing `bot-state.json` (runtime ignores, failure cooldowns with `LastFailureAt` decay timestamps, user locales, cursor watermarks under `Cursors` such as `rust-crates`, `cve-active-watch`, `cve-active-watch-poison`, and `candidate-scheduler-origin`) and default `lookout-first-seen.json` (relative paths fail startup validation). When empty, resolves in order: `LocalApplicationData/abaci-bot` -> `$XDG_DATA_HOME/abaci-bot` -> `$HOME/.local/share/abaci-bot` -> ephemeral temp directory (logging a warning). Mount this directory as a persistent volume in container deployments. |
-| `LocaleRetentionDays` | `int` | `180` | Days to retain inactive user language preferences before pruning (`>= 1`). |
-| `DefaultLocale` | `string` | `"en"` | Global fallback locale (`"en"`, `"zh"`, or `"en-*"` / `"zh-*"` subtags normalized on validation). |
-| `RepositoryForcedLocales` | `object` | `{}` | Map of `"owner/repo"` to `"en"`, `"zh"`, or `"en-*"` / `"zh-*"` subtags. Locks the repository language and disables `@<bot> lang`. |
-| `RepositoryDefaultLocales` | `object` | `{}` | Map of `"owner/repo"` to `"en"`, `"zh"`, or `"en-*"` / `"zh-*"` subtags. Fallback when the user has not chosen a personal preference. |
-| `EphemeralReplyDeleteMinutes` | `int` | `5` | Delay in minutes (`0..1440`) before ephemeral usage and rejection replies are processed by `EphemeralReplyService` (author confirmation prompts use `AuthorLockConfirmTimeoutMinutes`). Setting `0` disables automatic cleanup. |
-| `EphemeralReplyAction` | `enum` | `"Delete"` | Action taken on expired ephemeral replies: `"Delete"` (deletes the comment) or `"Minimize"` (minimizes as `OUTDATED`). |
-| `GeneralDocumentationLinks` | `DocumentationLink[]` | `[]` | Max 5 unique non-empty URL strings (rendered verbatim) (`Title`, optional `TitleZh`, `Url`). Rendered once in consolidated PR governance review footers alongside triggered module `DocumentationLinks` when at least one triggered section enables `IncludeGeneralDocs`. |
-
----
-
-## 4. Failure Handling
-
-- **Single-Instance Exclusive State Lock**: `JsonBotStateStore` acquires an OS-level exclusive lock handle (`FileShare.None`) on `bot-state.lock` in `BotState:StateDirectory` at startup. Starting a second instance targeting the same state directory fails fast with `InvalidOperationException` rather than silently overwriting `bot-state.json` (the OS releases the lock automatically on process exit).
-- **Atomic Persistence**: `JsonBotStateStore` writes to a temporary file and atomically replaces `bot-state.json`.
-- **Corrupt State vs. I/O Read Failure**: Invalid JSON syntax or null-deserializing `bot-state.json` logs `LogLevel.Error` (surfaced via `/health?verbose=true` `runtime.lastError`), moves the corrupt file to `bot-state.json.corrupt.<yyyyMMddHHmmss>`, and starts with an empty in-memory state (failing fast with `InvalidOperationException` if moving the corrupt file fails). Conversely, filesystem read/permission errors (`IOException` / `UnauthorizedAccessException`) reading an existing `bot-state.json` fail fast immediately without renaming or clearing the file.
-- **Persistence Failure Handling**: Runtime disk write errors during `SaveState` log `LogLevel.Error` and throw; `JsonBotStateStore` rolls back in-memory state for control-plane mutations so memory never diverges from disk, and `BotControlPlaneService` replies explicitly that persistence failed and the command was not applied.
-- **State-First Commit & Reply Resilience**: Control-plane mutations persist on disk before posting GitHub confirmation comments; HTTP 403 (`ForbiddenException`) or transient reply failures on locked/archived pull requests are logged safely without rolling back committed state.
-- **Fail-Closed Authorization**: `ignore` and `unignore` verify `triage`+ repository permission via `IRepositoryPermissionService`; lookup errors deny the mutation.
+Atomic state persistence, corruption recovery, and locale resolution are documented in [internals/bot-control-plane.md](../internals/bot-control-plane.md).

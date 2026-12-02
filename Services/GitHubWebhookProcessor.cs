@@ -279,9 +279,19 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
 
     private sealed record TolerantWorkflowRunWebhookEvent(WorkflowRunPayload Payload) : WebhookEvent;
 
+    private sealed record IgnoredIssuesWebhookEvent(string? DeliveryId) : WebhookEvent;
+
     public override WebhookEvent DeserializeWebhookEvent(WebhookHeaders headers, string body)
     {
         _currentRawDelivery.Value = (headers, body);
+        if (string.Equals(headers.Event, "issues", StringComparison.OrdinalIgnoreCase))
+        {
+            _logger?.LogDebug(
+                "Ignoring unsubscribed GitHub 'issues' webhook delivery {DeliveryId} before strict deserialization.",
+                headers.Delivery ?? "<none>");
+            return new IgnoredIssuesWebhookEvent(headers.Delivery);
+        }
+
         try
         {
             return base.DeserializeWebhookEvent(headers, body);
@@ -310,6 +320,15 @@ public class GitHubWebhookProcessor : WebhookEventProcessor
     {
         try
         {
+            if (webhookEvent is IgnoredIssuesWebhookEvent)
+            {
+                if (_currentReplayDelivery.Value is { } replayDelivery)
+                {
+                    _inboxStore?.MarkCompleted(replayDelivery.DeliveryId);
+                }
+                return;
+            }
+
             if (webhookEvent is TolerantWorkflowRunWebhookEvent tolerant)
             {
                 await ExecuteWithDeliveryDedupAsync(

@@ -1,52 +1,44 @@
-# Contributor Classification Module
+# Contributor Classification
 
-Categorizes pull requests by the commit author's email domain so maintainers can
-filter student and external community contributions.
+Tags pull requests from student or external community contributors based on commit author email addresses.
 
----
-
-## 1. Purpose and Trigger Events
-
-- **Priority**: 20.
-- **Trigger events**: `pull_request` on `opened`, `synchronize`, `reopened`,
-  `converted_to_draft`, and `ready_for_review`.
-- **Repository scope**: every repository the App serves; no per-repository allowlist.
-
-## 2. Classification Logic
-
-The module reads the author email of the pull request's commits.
-
-| Author email | Result |
+<!-- docs:begin at-a-glance -->
+| Item | Value |
 |---|---|
-| Domain `iscas.ac.cn` (official staff) | No community label; existing `Community:` labels are removed. |
-| Ends with `.oerv@isrc.iscas.ac.cn`, `.or@isrc.iscas.ac.cn`, or `.riscv@isrc.iscas.ac.cn` | `Community: Student contribution` |
-| Any other parseable domain | `Community: Contribution` |
-| Missing or unparseable email | Existing `Community:` labels are removed |
+| Triggers | `pull_request.opened`, `pull_request.synchronize`, `pull_request.reopened`, `pull_request.converted_to_draft`, `pull_request.ready_for_review` |
+| Writes | labels |
+| Defaults | Always active (no configuration section) |
+| Permissions | Issues: read & write, Pull requests: read, Contents: read |
+<!-- docs:end at-a-glance -->
 
-If the email lookup fails because of a transient API or network error, the module
-leaves the existing labels untouched instead of guessing.
+## Quick start
 
-## 3. Managed Labels and Mutex Group
+1. Contributor classification is always active and requires no configuration section in `appsettings.json`.
+2. Provision the `Community: Student contribution` and `Community: Contribution` labels in the repository.
+3. Ensure the GitHub App has `Pull requests: Read`, `Contents: Read`, and `Issues: Read & write` permissions.
 
-- `Community: Student contribution`
-- `Community: Contribution`
+## What you will see
 
-The two labels form a single-choice mutex group in `LabelMutexEngine`; the module
-reconciles its complete managed set, so changing the author email removes the stale
-classification.
+<!-- docs:begin labels -->
+| Label | Mutex Group |
+|---|---|
+| `Community: Contribution` | Contribution |
+| `Community: Student contribution` | Contribution |
+<!-- docs:end labels -->
 
-## 4. Configuration Options
+```text
+Ends with .oerv/.or/.riscv@isrc.iscas.ac.cn -> Community: Student contribution
+Domain iscas.ac.cn                            -> No community label
+Any other parseable domain                    -> Community: Contribution
+```
 
-This module has no options of its own. It uses the GitHub App credentials and does
-not read a configuration section.
+## Troubleshooting
 
-## 5. Failure Behaviour
+| Symptom | Likely cause | Action |
+|---|---|---|
+| No community label added | Author commits use an `@iscas.ac.cn` email address | Expected behavior for internal ISCAS contributors |
+| `Community: Contribution` instead of Student | Email does not end with `.oerv/.or/.riscv@isrc.iscas.ac.cn` | Expected behavior; only those three intern subdomains map to Student |
 
-- Email lookup failure: labels are preserved and no exception escapes the module.
-- Unknown or missing domain: both community labels are removed.
-- Staff addresses never receive a community label.
+## Internals
 
-## 6. Tests
-
-- `tests/abaci-bot.Tests/PipelineAndModulesTests.cs` covers the classification and
-  reconciliation paths.
+Email domain matching rules and commit inspection details are documented in [internals/user-contribution.md](../internals/user-contribution.md).

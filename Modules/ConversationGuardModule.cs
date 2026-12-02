@@ -12,6 +12,15 @@ namespace abaci_bot.Modules;
 /// Conversation guard governance module (Priority: 95).
 /// Processes conversational management mention commands (<c>@&lt;bot&gt; lock</c>, <c>unlock</c>, <c>hide</c>, <c>archive</c>) posted in PR issue comments.
 /// </summary>
+[ModuleDoc(
+    Slug = "conversation-guard",
+    DisplayName = "Conversation Guard",
+    Summary = "Moderates PR discussions via `@<bot> lock`, `unlock`, `hide @user`, `archive` and locks inactive closed PRs.",
+    OptionsSection = "ConversationGuard",
+    Triggers = ["issue_comment.created (@mention)", "schedule (SweepIntervalHours)"],
+    Writes = ["comments", "conversation locks"],
+    Permissions = ["Issues: read & write", "Pull requests: read & write", "Metadata: read"],
+    DisplayOrder = 170)]
 public class ConversationGuardModule : IPullRequestModule
 {
     private readonly ConversationGuardOptions _options;

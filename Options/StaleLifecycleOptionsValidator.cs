@@ -12,19 +12,19 @@ public class StaleLifecycleOptionsValidator : IValidateOptions<StaleLifecycleOpt
     {
         var failures = new List<string>();
 
-        if (options.StaleDays <= 0)
+        if (options.StaleDays <= 0 || options.StaleDays > 3650)
         {
-            failures.Add($"{nameof(options.StaleDays)} must be positive (got {options.StaleDays}).");
+            failures.Add($"{nameof(options.StaleDays)} must be between 1 and 3650 (got {options.StaleDays}).");
         }
 
-        if (options.CloseDays <= 0)
+        if (options.CloseDays <= 0 || options.CloseDays > 3650)
         {
-            failures.Add($"{nameof(options.CloseDays)} must be positive (got {options.CloseDays}).");
+            failures.Add($"{nameof(options.CloseDays)} must be between 1 and 3650 (got {options.CloseDays}).");
         }
 
-        if (options.CheckIntervalHours <= 0)
+        if (options.CheckIntervalHours <= 0 || options.CheckIntervalHours > 8760)
         {
-            failures.Add($"{nameof(options.CheckIntervalHours)} must be positive (got {options.CheckIntervalHours}).");
+            failures.Add($"{nameof(options.CheckIntervalHours)} must be between 1 and 8760 (got {options.CheckIntervalHours}).");
         }
 
         if (options.RequestThrottleMilliseconds < 0)

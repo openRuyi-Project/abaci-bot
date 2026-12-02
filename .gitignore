@@ -59,6 +59,9 @@ nunit-*.xml
 # Our own files
 appsettings.json
 
+# Github Wiki Subproject
+abaci-bot.wiki/
+
 # User-specific files
 .idea
 .vs/

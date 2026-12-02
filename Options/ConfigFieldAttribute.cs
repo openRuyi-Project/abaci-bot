@@ -27,4 +27,5 @@ public sealed class ConfigFieldAttribute : Attribute
     public bool Multiline { get; init; }
     public string? MapKeyFormat { get; init; }
     public string? MapValueFormat { get; init; }
+    public bool Advanced { get; init; }
 }

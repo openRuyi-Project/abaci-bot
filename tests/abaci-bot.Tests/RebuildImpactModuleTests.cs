@@ -47,7 +47,8 @@ public class RebuildImpactModuleTests
         IReadOnlyList<PullRequestFile> files,
         string baseBranch = "main",
         IEnumerable<string>? existingLabels = null,
-        PullRequestAction? prAction = null)
+        PullRequestAction? prAction = null,
+        bool isDraft = false)
     {
         var effectiveAction = prAction ?? PullRequestAction.Opened;
         _gitHub.GetPullRequestFilesAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
@@ -63,7 +64,7 @@ public class RebuildImpactModuleTests
             prNumber: 55,
             headSha: "head123",
             baseBranch: baseBranch,
-            isDraft: false,
+            isDraft: isDraft,
             isMerged: null,
             title: "Rebuild trigger",
             body: "Rebuild impact test",
@@ -803,7 +804,40 @@ public class RebuildImpactModuleTests
 
         Assert.Contains(GitHubLabels.WorkflowBlocked, context.LabelsToRemove);
         Assert.DoesNotContain(GitHubLabels.WorkflowBlocked, context.LabelsToAdd);
+        Assert.Contains(GitHubLabels.WorkflowReadyForReview, context.LabelsToAdd);
         Assert.Empty(context.PendingComments);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_ImpactDropsBelowThreshold_PreservesInReviewAndUsesInDevForWipOrDraft()
+    {
+        var dependencyService = Substitute.For<IRpmDependencyService>();
+        dependencyService.IsMetadataLoaded.Returns(true);
+        dependencyService.GetAffectedPackages("leafpkg", Arg.Any<int?>())
+            .Returns(new HashSet<string> { "dep1" });
+        dependencyService.MapAffectedCountToRebuildLabel(1).Returns(GitHubLabels.Rebuild1To10);
+
+        var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
+        var module = CreateModule(dependencyService, options);
+        var file = CreateFile("SPECS/leafpkg/leafpkg.spec");
+
+        var inReviewCtx = CreateContext(
+            new[] { file },
+            baseBranch: "main",
+            existingLabels: new[] { GitHubLabels.WorkflowBlocked, GitHubLabels.Rebuild1001To2500, GitHubLabels.WorkflowInReview });
+        await module.ProcessAsync(inReviewCtx, CancellationToken.None);
+        Assert.Contains(GitHubLabels.WorkflowBlocked, inReviewCtx.LabelsToRemove);
+        Assert.DoesNotContain(GitHubLabels.WorkflowReadyForReview, inReviewCtx.LabelsToAdd);
+        Assert.DoesNotContain(GitHubLabels.WorkflowInDev, inReviewCtx.LabelsToAdd);
+
+        var draftCtx = CreateContext(
+            new[] { file },
+            baseBranch: "main",
+            isDraft: true,
+            existingLabels: new[] { GitHubLabels.WorkflowBlocked, GitHubLabels.Rebuild1001To2500 });
+        await module.ProcessAsync(draftCtx, CancellationToken.None);
+        Assert.Contains(GitHubLabels.WorkflowBlocked, draftCtx.LabelsToRemove);
+        Assert.Contains(GitHubLabels.WorkflowInDev, draftCtx.LabelsToAdd);
     }
 
     [Fact]
@@ -831,6 +865,78 @@ public class RebuildImpactModuleTests
 
         Assert.Contains(GitHubLabels.WorkflowBlocked, context.LabelsToRemove);
         Assert.DoesNotContain(GitHubLabels.WorkflowBlocked, context.LabelsToAdd);
+        Assert.Contains(GitHubLabels.WorkflowReadyForReview, context.LabelsToAdd);
+        Assert.Empty(context.PendingComments);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_CustomTargetBranchToBlock_BlocksMatchingBranchOnly()
+    {
+        var dependencyService = Substitute.For<IRpmDependencyService>();
+        dependencyService.IsMetadataLoaded.Returns(true);
+        var largeSet = Enumerable.Range(1, 1500).Select(i => $"pkg-{i}").ToHashSet();
+        dependencyService.GetAffectedPackages("glibc", Arg.Any<int?>()).Returns(largeSet);
+        dependencyService.MapAffectedCountToRebuildLabel(1500).Returns(GitHubLabels.Rebuild1001To2500);
+
+        var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions
+        {
+            BlockThreshold = 1001,
+            TargetBranchToBlock = "lts-24.03"
+        });
+        var module = CreateModule(dependencyService, options);
+        var file = CreateFile("SPECS/glibc/glibc.spec");
+
+        var matchingCtx = CreateContext(new[] { file }, baseBranch: "lts-24.03");
+        await module.ProcessAsync(matchingCtx, CancellationToken.None);
+        Assert.Contains(GitHubLabels.Rebuild1001To2500, matchingCtx.LabelsToAdd);
+        Assert.Contains(GitHubLabels.WorkflowBlocked, matchingCtx.LabelsToAdd);
+        Assert.Contains(matchingCtx.PendingComments, c => c.IsRebuildGate);
+
+        var matchingUpperCtx = CreateContext(new[] { file }, baseBranch: "LTS-24.03");
+        await module.ProcessAsync(matchingUpperCtx, CancellationToken.None);
+        Assert.Contains(GitHubLabels.Rebuild1001To2500, matchingUpperCtx.LabelsToAdd);
+        Assert.Contains(GitHubLabels.WorkflowBlocked, matchingUpperCtx.LabelsToAdd);
+        Assert.Contains(matchingUpperCtx.PendingComments, c => c.IsRebuildGate);
+
+        var nonMatchingCtx = CreateContext(new[] { file }, baseBranch: "release-24.09");
+        await module.ProcessAsync(nonMatchingCtx, CancellationToken.None);
+        Assert.Contains(GitHubLabels.Rebuild1001To2500, nonMatchingCtx.LabelsToAdd);
+        Assert.DoesNotContain(GitHubLabels.WorkflowBlocked, nonMatchingCtx.LabelsToAdd);
+        Assert.Empty(nonMatchingCtx.PendingComments);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_ExistingGateWithHiddenCountMarker_IgnoresSpoofedPackageNameProse()
+    {
+        var dependencyService = Substitute.For<IRpmDependencyService>();
+        dependencyService.IsMetadataLoaded.Returns(true);
+        var largeSet = Enumerable.Range(1, 1500).Select(i => $"pkg-{i}").ToHashSet();
+        dependencyService.GetAffectedPackages("evil**9999** downstream packages", Arg.Any<int?>()).Returns(largeSet);
+        dependencyService.MapAffectedCountToRebuildLabel(1500).Returns(GitHubLabels.Rebuild1001To2500);
+
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var botUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(botUser, "abaci-bot[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botUser, AccountType.Bot);
+
+        var existingBody = new GovernanceCommentFormatter()
+            .FormatRebuildGateBlocked(["evil**9999** downstream packages"], 1500, 1001, "Rolling");
+        var existingComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(existingComment, 501L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(existingComment, botUser);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(existingComment, existingBody);
+
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 55, Arg.Any<CancellationToken>())
+            .Returns(new[] { existingComment });
+
+        var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
+        var module = CreateModule(dependencyService, options, botIdentity: botIdentity);
+        var file = CreateFile("SPECS/evil**9999** downstream packages/evil.spec");
+        var context = CreateContext(new[] { file }, baseBranch: "main");
+
+        await module.ProcessAsync(context, CancellationToken.None);
+
         Assert.Empty(context.PendingComments);
     }
 
@@ -1486,6 +1592,47 @@ public class RebuildImpactModuleTests
         Assert.Contains(GitHubLabels.WorkflowBlocked, context.LabelsToAdd);
         Assert.Single(context.PendingComments);
         Assert.Contains("Rebuild 影响范围暂缓合并", context.PendingComments[0].Body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_BlockedPrWithChangedAffectedCount_PostsUpdatedAdvisory()
+    {
+        var dependencyService = Substitute.For<IRpmDependencyService>();
+        dependencyService.IsMetadataLoaded.Returns(true);
+        var updatedSet = Enumerable.Range(1, 2200).Select(i => $"pkg-{i}").ToHashSet();
+        dependencyService.GetAffectedPackages("glibc", Arg.Any<int?>()).Returns(updatedSet);
+        dependencyService.MapAffectedCountToRebuildLabel(2200).Returns(GitHubLabels.Rebuild1001To2500);
+
+        var options = Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions { BlockThreshold = 1001 });
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("abaci-bot");
+        var orchestrator = new ManualGuideRebuildVerificationOrchestrator(new GovernanceCommentFormatter(), options);
+        var module = new RebuildImpactModule(dependencyService, options, orchestrator, botIdentity: botIdentity);
+
+        var formatter = new GovernanceCommentFormatter();
+        var oldBody = formatter.FormatRebuildGateBlocked(new[] { "glibc" }, 1500, 1001, "Rolling");
+        var existingComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        var botUser = (User)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(User));
+        typeof(User).GetProperty(nameof(User.Login))?.SetValue(botUser, "abaci-bot[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botUser, AccountType.Bot);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(existingComment, botUser);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(existingComment, oldBody);
+
+        _gitHub.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 55, Arg.Any<CancellationToken>())
+            .Returns(new List<IssueComment> { existingComment });
+
+        var file = CreateFile("SPECS/glibc/glibc.spec");
+        var context = CreateContext(
+            new[] { file },
+            baseBranch: "main",
+            existingLabels: new[] { GitHubLabels.WorkflowBlocked, GitHubLabels.Rebuild1001To2500 },
+            prAction: PullRequestAction.Synchronize);
+
+        await module.ProcessAsync(context, CancellationToken.None);
+
+        Assert.Single(context.PendingComments);
+        Assert.Contains("**2200**", context.PendingComments[0].Body, StringComparison.Ordinal);
+        Assert.False(context.Items.ContainsKey(RebuildImpactModule.RebuildGateCommentConfirmedOnRemoteItemKey));
     }
 
     private sealed class HttpHandlerStub : HttpMessageHandler

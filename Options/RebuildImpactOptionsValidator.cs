@@ -12,9 +12,11 @@ public class RebuildImpactOptionsValidator : IValidateOptions<RebuildImpactOptio
     {
         var failures = new List<string>();
 
-        if (options.RefreshIntervalHours <= 0)
+        if (!double.IsFinite(options.RefreshIntervalHours) ||
+            options.RefreshIntervalHours <= 0 ||
+            options.RefreshIntervalHours > 8760)
         {
-            failures.Add($"{nameof(options.RefreshIntervalHours)} must be positive (got {options.RefreshIntervalHours}).");
+            failures.Add($"{nameof(options.RefreshIntervalHours)} must be finite and within (0, 8760] (got {options.RefreshIntervalHours}).");
         }
 
         if (options.BlockThreshold < 0)

@@ -760,6 +760,148 @@ public class DemoConfigurationOptionsTests
         return comments;
     }
 
+    [Fact]
+    public void ValidatorBackedEmptyBehaviors_DoNotContradictRuntimeValidators()
+    {
+        var packageUpdateTarget = typeof(PackageUpdateOptions)
+            .GetProperty(nameof(PackageUpdateOptions.TargetRepository))!
+            .GetCustomAttribute<ConfigFieldAttribute>()!;
+        Assert.False(new PackageUpdateOptionsValidator().Validate(
+            null,
+            new PackageUpdateOptions { Enabled = true, TargetRepository = string.Empty }).Succeeded);
+        Assert.False(new PackageUpdateOptionsValidator().Validate(
+            null,
+            new PackageUpdateOptions { Enabled = false, TargetRepository = string.Empty }).Succeeded);
+        foreach (var validRepo in new[] { " openRuyi-Project/openRuyi " })
+        {
+            Assert.True(new PackageUpdateOptionsValidator().Validate(
+                null,
+                new PackageUpdateOptions { Enabled = true, TargetRepository = validRepo }).Succeeded);
+        }
+        foreach (var invalidRepo in new[] { "owner/", "/repo", " / ", "owner / repo", "a/b/c" })
+        {
+            Assert.False(new PackageUpdateOptionsValidator().Validate(
+                null,
+                new PackageUpdateOptions { Enabled = true, TargetRepository = invalidRepo }).Succeeded);
+        }
+        Assert.Contains("fail", packageUpdateTarget.EmptyBehavior, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("when Enabled=true", packageUpdateTarget.EmptyBehavior, StringComparison.OrdinalIgnoreCase);
+
+        var packageUpdateBranch = typeof(PackageUpdateOptions)
+            .GetProperty(nameof(PackageUpdateOptions.BranchPrefix))!
+            .GetCustomAttribute<ConfigFieldAttribute>()!;
+        var branchResult = new PackageUpdateOptionsValidator().Validate(
+            null,
+            new PackageUpdateOptions { Enabled = true, BranchPrefix = string.Empty });
+        Assert.True(branchResult.Succeeded);
+        Assert.Contains("autoupdate/", packageUpdateBranch.EmptyBehavior, StringComparison.Ordinal);
+
+        var cveWatchTarget = typeof(CveActiveWatchOptions)
+            .GetProperty(nameof(CveActiveWatchOptions.TargetRepository))!
+            .GetCustomAttribute<ConfigFieldAttribute>()!;
+        Assert.False(new CveActiveWatchOptionsValidator().Validate(
+            null,
+            new CveActiveWatchOptions { Enabled = true, TargetRepository = string.Empty }).Succeeded);
+        Assert.False(new CveActiveWatchOptionsValidator().Validate(
+            null,
+            new CveActiveWatchOptions { Enabled = false, TargetRepository = string.Empty }).Succeeded);
+        foreach (var validRepo in new[] { " openRuyi-Project/openRuyi " })
+        {
+            Assert.True(new CveActiveWatchOptionsValidator().Validate(
+                null,
+                new CveActiveWatchOptions { Enabled = true, TargetRepository = validRepo }).Succeeded);
+        }
+        foreach (var invalidRepo in new[] { "owner/", "/repo", " / ", "owner / repo", "a/b/c" })
+        {
+            Assert.False(new CveActiveWatchOptionsValidator().Validate(
+                null,
+                new CveActiveWatchOptions { Enabled = true, TargetRepository = invalidRepo }).Succeeded);
+        }
+        Assert.Contains("fail", cveWatchTarget.EmptyBehavior, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("when Enabled=true", cveWatchTarget.EmptyBehavior, StringComparison.OrdinalIgnoreCase);
+
+        var spdxParallelism = typeof(SpdxComplianceOptions)
+            .GetProperty(nameof(SpdxComplianceOptions.MaxDegreeOfParallelism))!
+            .GetCustomAttribute<ConfigFieldAttribute>()!;
+        var spdxResult = new SpdxComplianceOptionsValidator().Validate(
+            null,
+            new SpdxComplianceOptions { MaxDegreeOfParallelism = 0 });
+        Assert.False(spdxResult.Succeeded);
+        Assert.Contains("fail", spdxParallelism.EmptyBehavior, StringComparison.OrdinalIgnoreCase);
+
+        Assert.False(new PackageUpdateOptionsValidator().Validate(
+            null,
+            new PackageUpdateOptions { CheckIntervalHours = 8761 }).Succeeded);
+        Assert.False(new CveActiveWatchOptionsValidator().Validate(
+            null,
+            new CveActiveWatchOptions { CheckIntervalHours = int.MaxValue }).Succeeded);
+        Assert.False(new StaleLifecycleOptionsValidator().Validate(
+            null,
+            new StaleLifecycleOptions { CheckIntervalHours = int.MaxValue }).Succeeded);
+        Assert.False(new StaleLifecycleOptionsValidator().Validate(
+            null,
+            new StaleLifecycleOptions { StaleDays = int.MaxValue }).Succeeded);
+        Assert.False(new StaleLifecycleOptionsValidator().Validate(
+            null,
+            new StaleLifecycleOptions { CloseDays = int.MaxValue }).Succeeded);
+        Assert.False(new PackageUpdateOptionsValidator().Validate(
+            null,
+            new PackageUpdateOptions { CooldownHours = int.MaxValue }).Succeeded);
+        Assert.False(new CveActiveWatchOptionsValidator().Validate(
+            null,
+            new CveActiveWatchOptions { CacheExpirationHours = int.MaxValue }).Succeeded);
+        Assert.False(new BotStateOptionsValidator().Validate(
+            null,
+            new BotStateOptions { LocaleRetentionDays = int.MaxValue }).Succeeded);
+        Assert.False(new PackageUpdateOptionsValidator().Validate(
+            null,
+            new PackageUpdateOptions { GiveUpIssueCooldownDays = int.MaxValue }).Succeeded);
+        Assert.False(new PackageUpdateOptionsValidator().Validate(
+            null,
+            new PackageUpdateOptions { Lookout = new LookoutUpdateOptions { StaleThresholdHours = int.MaxValue } }).Succeeded);
+    }
+
+    [Fact]
+    public void ConfigSchemaCatalog_ValidatorSources_MatchProgramRegistrations()
+    {
+        var repoRoot = Path.GetDirectoryName(DemoConfigPath)!;
+        var programText = File.ReadAllText(Path.Combine(repoRoot, "Program.cs"));
+
+        var registeredValidatorsByOptions = Regex.Matches(
+                programText,
+                @"IValidateOptions<([A-Za-z0-9_]+)>,\s*([A-Za-z0-9_]+)")
+            .ToDictionary(
+                m => m.Groups[1].Value,
+                m => m.Groups[2].Value,
+                StringComparer.Ordinal);
+
+        foreach (var section in ConfigSchemaCatalog.BuildSections())
+        {
+            if (section.DefaultsSource.StartsWith("Options/", StringComparison.Ordinal))
+            {
+                var optionsTypeName = Path.GetFileNameWithoutExtension(section.DefaultsSource);
+                if (registeredValidatorsByOptions.TryGetValue(optionsTypeName, out var expectedValidator))
+                {
+                    Assert.Equal($"Options/{expectedValidator}.cs", section.ValidatorSource);
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(section.ValidatorSource))
+            {
+                continue;
+            }
+
+            var validatorPath = Path.Combine(repoRoot, section.ValidatorSource.Replace('/', Path.DirectorySeparatorChar));
+            Assert.True(File.Exists(validatorPath), $"ValidatorSource '{section.ValidatorSource}' does not exist.");
+
+            var fileName = Path.GetFileNameWithoutExtension(section.ValidatorSource);
+            if (fileName.EndsWith("OptionsValidator", StringComparison.Ordinal))
+            {
+                Assert.Contains(fileName, programText, StringComparison.Ordinal);
+            }
+        }
+    }
+
     private static bool IsComplexType(Type type)
     {
         return type != typeof(string)

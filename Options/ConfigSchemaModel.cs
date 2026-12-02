@@ -46,7 +46,8 @@ public sealed record ConfigFieldDescriptor(
     string? MapKeyFormat,
     string? MapValueFormat,
     IReadOnlyList<ConfigFieldDescriptor> NestedFields,
-    IReadOnlyList<ConfigFieldDescriptor> ItemFields);
+    IReadOnlyList<ConfigFieldDescriptor> ItemFields,
+    bool Advanced = false);
 
 /// <summary>
 /// Strongly typed metadata descriptor for a root configuration section (backed either by an

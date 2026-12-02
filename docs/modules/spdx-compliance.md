@@ -1,77 +1,72 @@
-# SPDX License Compliance Module
+# SPDX Compliance
 
-Validates that `License:` declarations in changed RPM `.spec` files conform to canonical SPDX license expressions.
+Validates that `License:` headers in modified `.spec` files conform to canonical SPDX expressions.
 
----
+<!-- docs:begin at-a-glance -->
+| Item | Value |
+|---|---|
+| Triggers | `pull_request.opened`, `pull_request.synchronize`, `pull_request.reopened`, `pull_request.ready_for_review` |
+| Writes | labels, comments |
+| Defaults | `Enabled=true` |
+| Permissions | Issues: read & write, Pull requests: read, Contents: read |
+<!-- docs:end at-a-glance -->
 
-## 1. Purpose and Trigger Events
+## Quick start
 
-Maintains legal and open-source license compliance across package repositories by detecting non-standard, deprecated, or invalid license identifiers in package specifications.
-
-### Trigger Events
-- `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review`)
-
----
-
-## 2. Evaluation Logic and Workflow
-
-```mermaid
-flowchart TD
-    Spec["Changed .spec File"] --> Parse["Extract License: Header"]
-    Parse --> Tokenize["Tokenize Operators (AND, OR, WITH)"]
-    Tokenize --> Validate{"Is identifier in Canonical SPDX Database?"}
-    Validate -- Yes --> Clean["No Action / Clear Previous Issue"]
-    Validate -- No --> AliasCheck{"Is valid alias AND AllowLegacyAliases = true?"}
-    AliasCheck -- Yes --> Clean
-    AliasCheck -- No --> FlagIssue["Add Compliance: License Issue<br>Post Diagnostic Comment"]
-```
-
----
-
-## 3. Managed Labels
-
-- `Compliance: License Issue`: Applied when one or more license identifiers in changed specs fail SPDX validation.
-
----
-
-## 4. Configuration Options
-
-Configured under the `SpdxCompliance` JSON section:
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `Enabled` | `bool` | `true` | Master switch for the license validation module. |
-| `UpdateRemoteUrl` | `string` | `https://spdx.org/licenses/licenses.json` | Canonical SPDX licenses list endpoint. |
-| `UpdateExceptionsRemoteUrl` | `string` | `https://spdx.org/licenses/exceptions.json` | Canonical SPDX exceptions list endpoint. |
-| `AutoUpdateIntervalHours` | `double` | `24` | Interval in hours between background updates of the local SPDX database. `0` disables periodic refresh. |
-| `AllowLegacyAliases` | `bool` | `true` | When `true`, accepts recognized legacy aliases (e.g. `GPLv2+`) without flagging an issue. |
-| `MaxDegreeOfParallelism` | `int` | `8` | Maximum concurrent license expressions evaluated in parallel. |
-| `DocumentationLinks` | `DocumentationLink[]` | `[]` | Max 5 unique non-empty URL strings (rendered verbatim) (`Title`, optional `TitleZh`, `Url`) appended to the consolidated PR review footer when SPDX compliance issues are reported. |
-
----
-
-## 5. Failure Handling and Fallback Semantics
-
-- **Remote API Unavailability**: If `spdx.org` is unreachable during background updates, the module falls back to its built-in embedded canonical SPDX dataset without interrupting review workflows.
-- **Complex Expressions**: Supports compound expressions containing parentheses, `AND`, `OR`, and `WITH <Exception>`.
-
----
-
-## 6. Minimal Configuration Example
+1. SPDX validation is enabled by default under `SpdxCompliance` in `appsettings.json`.
+2. Ensure `Compliance: License Issue` exists in the repository before enabling.
 
 ```json
 {
   "SpdxCompliance": {
     "Enabled": true,
-    "AllowLegacyAliases": true,
-    "AutoUpdateIntervalHours": 24
+    "AllowLegacyAliases": false
   }
 }
 ```
 
----
+## What you will see
 
-## 7. Relevant Test Suites
+<!-- docs:begin labels -->
+| Label | Mutex Group |
+|---|---|
+| `Compliance: License Issue` | Standalone |
+<!-- docs:end labels -->
 
-- `tests/abaci-bot.Tests/SpdxComplianceModuleTests.cs`
+<!-- docs:begin examples -->
+```text
+> [!TIP]
+> **SPDX License Tag Update Suggested**
+> To help keep package metadata compliant, please update the `License:` field(s) below to use standard SPDX identifiers:
+> - `SPECS/example/example.spec`: declared `GPLv3+` (Unknown or deprecated SPDX identifier; use GPL-3.0-or-later.).
+>
+> You can look up standard identifiers in the [SPDX License List](https://spdx.org/licenses/) and push an update whenever you're ready.
+```
+<!-- docs:end examples -->
 
+## Configuration
+
+<!-- docs:begin configuration-basic -->
+| Option | Type | Default | Range / Allowed | Description |
+|---|---|---|---|---|
+| `SpdxCompliance:Enabled` | `bool` | `true` | — | Enables or disables the SPDX license compliance scanning module. |
+| `SpdxCompliance:UpdateRemoteUrl` | `string` | `"https://spdx.org/licenses/licenses.json"` | — | Remote URL of the official SPDX licenses JSON index. Empty/zero: the embedded license list is used and no remote refresh is attempted. |
+| `SpdxCompliance:UpdateExceptionsRemoteUrl` | `string` | `"https://spdx.org/licenses/exceptions.json"` | — | Remote URL of the official SPDX exceptions JSON index. Empty/zero: the embedded exception list is used and no remote refresh is attempted. |
+| `SpdxCompliance:AutoUpdateIntervalHours` | `double` | `24` | 0..8760 hours | Periodic background update interval for SPDX data. Empty/zero: 0 disables periodic refresh; the last loaded list remains in memory. |
+| `SpdxCompliance:AllowLegacyAliases` | `bool` | `true` | — | Whether known RPM legacy license aliases (GPLv2+, ASL 2.0, etc.) are accepted. |
+| `SpdxCompliance:MaxDegreeOfParallelism` | `int` | `8` | >= 1 concurrent workers | Maximum concurrency used for parallel spec evaluation. Empty/zero: values < 1 fail startup validation. |
+| `SpdxCompliance:DocumentationLinks` | `object[]` | `[]` | — | Module-specific documentation links appended to the consolidated PR review footer when SpdxCompliance triggers a license compliance notice. Empty/zero: no SPDX-specific documentation links are appended. |
+<!-- docs:end configuration-basic -->
+
+See [appsettings.demo.jsonc](../../appsettings.demo.jsonc) for the complete reference with defaults and bounds.
+
+## Troubleshooting
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| Valid legacy license flagged | `AllowLegacyAliases` is `false` (strict SPDX 3.x mode) | Update `.spec` `License:` to canonical SPDX or set `AllowLegacyAliases: true` |
+| No check runs on `.spec` | File was deleted in the PR or `Enabled` is `false` | Check `SpdxCompliance:Enabled` |
+
+## Internals
+
+SPDX expression parsing, catalog refresh, and macro handling are documented in [internals/spdx-compliance.md](../internals/spdx-compliance.md).

@@ -33,27 +33,28 @@ public class CveSecurityOptions
     [ConfigField(
         Description = "In-memory cache duration for confirmed CVE lookup results.",
         Unit = "hours",
-        Range = ">= 0",
+        Range = "0..8760",
         EmptyBehavior = "0 disables caching of resolved CVE records (higher API usage).")]
     public double CacheExpirationHours { get; set; } = 12;
 
     [ConfigField(
         Description = "In-memory cache duration for unknown/unindexed CVE records before re-querying.",
         Unit = "hours",
-        Range = ">= 0",
+        Range = "0..8760",
         EmptyBehavior = "0 prevents caching of unknown/unindexed CVEs.")]
     public double UnknownCacheExpirationHours { get; set; } = 1;
 
     [ConfigField(
         Description = "HTTP request timeout applied to each OSV/NVD request.",
         Unit = "seconds",
-        Range = "> 0")]
+        Range = "0.1..300")]
     public double RequestTimeoutSeconds { get; set; } = 15;
 
     [ConfigField(
         Description = "Module-specific documentation links appended to the consolidated PR review footer when VulnerabilityModule posts a CVE security breakdown notice.",
         Format = "JSON array of up to 5 objects { \"Title\": \"...\", \"TitleZh\": \"...\" (optional), \"Url\": \"https://...\" }",
         EmptyBehavior = "no CVE-specific documentation links are appended.",
-        Example = "[{ \"Title\": \"CVE Advisory Process\", \"TitleZh\": \"CVE 漏洞处理流程\", \"Url\": \"https://openruyi.org/docs/cve\" }]")]
+        Example = "[{ \"Title\": \"CVE Advisory Process\", \"TitleZh\": \"CVE 漏洞处理流程\", \"Url\": \"https://openruyi.org/docs/cve\" }]",
+        Advanced = true)]
     public List<DocumentationLink> DocumentationLinks { get; set; } = new();
 }

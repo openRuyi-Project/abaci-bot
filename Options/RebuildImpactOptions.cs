@@ -24,9 +24,10 @@ public class RebuildImpactOptions
     public string? LocalCachePath { get; set; }
 
     [ConfigField(
-        Description = "Polling interval for refreshing repository repodata (values below 0.1 are clamped to 0.1).",
+        Description = "Polling interval for refreshing repository repodata (must be finite and <= 8760; values below 0.1 are clamped to 0.1).",
         Unit = "hours",
-        Range = "> 0")]
+        Range = "> 0",
+        Advanced = true)]
     public double RefreshIntervalHours { get; set; } = 6;
 
     [ConfigField(
@@ -38,7 +39,8 @@ public class RebuildImpactOptions
         Description = "Maximum recursive traversal depth for transitive closure calculation.",
         Unit = "dependency hops",
         Range = ">= 1 or null",
-        EmptyBehavior = "null enables unlimited traversal depth.")]
+        EmptyBehavior = "null enables unlimited traversal depth.",
+        Advanced = true)]
     public int? MaxDepth { get; set; }
 
     [ConfigField(
@@ -48,8 +50,8 @@ public class RebuildImpactOptions
     public int BlockThreshold { get; set; } = 1001;
 
     [ConfigField(
-        Description = "Target release branch stream subject to rebuild impact merge blocking.",
-        AllowedValues = "\"Rolling\" or \"LTS\"",
+        Description = "Target release branch subject to rebuild impact merge blocking.",
+        Format = "branch name, matched case-insensitively against the pull request base branch",
         EmptyBehavior = "falls back to \"Rolling\" when omitted.")]
     public string TargetBranchToBlock { get; set; } = "Rolling";
 
@@ -57,6 +59,7 @@ public class RebuildImpactOptions
         Description = "Module-specific documentation links appended dynamically to the consolidated PR review footer when RebuildImpact triggers a blocked rebuild gate (deduplicated against inline body URLs and BotState:GeneralDocumentationLinks).",
         Format = "JSON array of up to 5 objects { \"Title\": \"...\", \"TitleZh\": \"...\" (optional), \"Url\": \"https://...\" }",
         EmptyBehavior = "no rebuild-specific documentation links are appended.",
-        Example = "[{ \"Title\": \"Rebuild Verification Guide\", \"TitleZh\": \"重构验证指南\", \"Url\": \"https://openruyi.org/docs/rebuild\" }]")]
+        Example = "[{ \"Title\": \"Rebuild Verification Guide\", \"TitleZh\": \"重构验证指南\", \"Url\": \"https://openruyi.org/docs/rebuild\" }]",
+        Advanced = true)]
     public List<DocumentationLink> DocumentationLinks { get; set; } = new();
 }

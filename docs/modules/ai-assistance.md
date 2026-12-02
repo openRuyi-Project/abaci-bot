@@ -1,58 +1,42 @@
-# AI Assistance Module
+# AI Assistance
 
-Detects author disclosures regarding AI assistance in pull request descriptions.
+Detects contributor AI-assistance disclosures in pull request descriptions and applies `AI Assistance`.
 
----
+<!-- docs:begin at-a-glance -->
+| Item | Value |
+|---|---|
+| Triggers | `pull_request.opened`, `pull_request.synchronize`, `pull_request.reopened`, `pull_request.converted_to_draft`, `pull_request.ready_for_review`, `pull_request.edited` |
+| Writes | labels |
+| Defaults | Always active (no configuration section) |
+| Permissions | Issues: read & write, Pull requests: read |
+<!-- docs:end at-a-glance -->
 
-## 1. Purpose and Trigger Events
+## Quick start
 
-Supports community transparency policies regarding machine-generated or AI-assisted contributions.
+1. AI assistance detection is always active and requires no configuration section in `appsettings.json`.
+2. Provision the `AI Assistance` label in the target repository.
+3. Contributors trigger the label by checking `- [x] I have read the [AI-Assisted Contribution Policy], and this Pull Request includes non-trivial AI-assisted content.` in the PR body.
 
-### Trigger Events
-- `pull_request` (`opened`, `synchronize`, `reopened`, `converted_to_draft`, `ready_for_review`, `edited`)
+## What you will see
 
----
+<!-- docs:begin labels -->
+| Label | Mutex Group |
+|---|---|
+| `AI Assistance` | Standalone |
+<!-- docs:end labels -->
 
-## 2. Evaluation Logic and Workflow
+```text
+PR body checks "- [x] I have read the [AI-Assisted Contribution Policy], ..." -> AI Assistance label added
+Checkbox unchecked or line absent                                          -> AI Assistance label absent
+```
 
-The module scans the pull request body text for checked markdown checkbox patterns corresponding to AI assistance declarations:
-- `[x] ... AI ...`
-- `[X] ... AI ...`
+## Troubleshooting
 
-If a checked declaration is present:
-- Adds `AI Assistance`.
+| Symptom | Likely cause | Action |
+|---|---|---|
+| Label not applied after edit | No line starts with `- [x]` and contains `I have read the [AI-Assisted Contribution Policy], and this Pull Request includes non-trivial AI-assisted content.` | Edit the PR description to check the template checkbox |
+| Label remains after unchecking | Only occurs if PR body edit webhook was missed | Trigger a PR edit or remove the label manually |
 
-If the PR description is subsequently edited to uncheck or remove the declaration:
-- Automatically schedules removal of `AI Assistance`.
+## Internals
 
----
-
-## 3. Managed Labels
-
-- `AI Assistance`
-
----
-
-## 4. Configuration Options
-
-This module operates without configuration keys.
-
----
-
-## 5. Failure Handling and Fallback Semantics
-
-- **Empty PR Body**: An empty or null body is treated as not AI-assisted; an existing `AI Assistance` label is removed.
-- **Dynamic Uncheck**: Subsequent edits that remove the checkbox safely remove the label.
-
----
-
-## 6. Minimal Configuration Example
-
-No configuration entries required.
-
----
-
-## 7. Relevant Test Suites
-
-- `tests/abaci-bot.Tests/PipelineAndModulesTests.cs`
-- `tests/abaci-bot.Tests/GitHubWebhookProcessorTests.cs`
+Checkbox matching rules are documented in [internals/ai-assistance.md](../internals/ai-assistance.md).

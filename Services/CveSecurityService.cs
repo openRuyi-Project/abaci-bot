@@ -228,7 +228,7 @@ public class CveSecurityService : ICveSecurityService, ICveNvdAttemptGateway
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(_options.RequestTimeoutSeconds));
 
             var url = $"{_options.OsvApiBaseUrl.TrimEnd('/')}/{Uri.EscapeDataString(cveId)}";
-            var response = await client.GetAsync(url, timeoutCts.Token);
+            using var response = await client.GetAsync(url, timeoutCts.Token);
 
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
                 return null;
@@ -330,7 +330,7 @@ public class CveSecurityService : ICveSecurityService, ICveNvdAttemptGateway
                 request.Headers.Add("apiKey", _options.NvdApiKey);
             }
 
-            var response = await client.SendAsync(request, timeoutCts.Token);
+            using var response = await client.SendAsync(request, timeoutCts.Token);
 
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
                 return null;

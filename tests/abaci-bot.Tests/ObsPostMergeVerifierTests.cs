@@ -1518,6 +1518,66 @@ public class ObsPostMergeVerifierTests
     }
 
     [Fact]
+    public async Task VerifyMergedPullRequestsAsync_OpenBlockedIndexLoadFails_DoesNotClearCooldown()
+    {
+        var gitHubMock = Substitute.For<IGitHubService>();
+        var obsServiceMock = Substitute.For<IObsBuildService>();
+        var pagedSearchMock = Substitute.For<IPagedIssueSearchGateway>();
+        var freshnessMock = Substitute.For<IObsBuildFreshnessGateway>();
+        var stateStoreMock = Substitute.For<IBotStateStore>();
+
+        var options = Microsoft.Extensions.Options.Options.Create(new PackageUpdateOptions
+        {
+            TargetRepository = "owner/repo",
+            DryRun = false,
+            BotLogin = "aqua-rium",
+            BranchPrefix = "autoupdate/",
+            Obs = new ObsOptions { Project = "openruyi", TargetRepository = "riscv64", TargetArch = "riscv64", RequireObsSuccessAfterMerge = true }
+        });
+
+        var repoObj = (Repository)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Repository));
+        typeof(Repository).GetProperty(nameof(Repository.FullName))?.SetValue(repoObj, "owner/repo");
+        var head = (GitReference)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GitReference));
+        typeof(GitReference).GetProperty(nameof(GitReference.Ref))?.SetValue(head, "autoupdate/pkg-cooldown");
+        typeof(GitReference).GetProperty(nameof(GitReference.Sha))?.SetValue(head, "h110");
+        typeof(GitReference).GetProperty(nameof(GitReference.Repository))?.SetValue(head, repoObj);
+        var pr = (PullRequest)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(PullRequest));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Number))?.SetValue(pr, 110);
+        typeof(PullRequest).GetProperty(nameof(PullRequest.User))?.SetValue(pr, CreateBotUser());
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Title))?.SetValue(pr, "SPECS: bump pkg-cooldown 1.0 -> 2.0");
+        typeof(PullRequest).GetProperty(nameof(PullRequest.MergeCommitSha))?.SetValue(pr, "aaaa1111bbbb2222");
+        typeof(PullRequest).GetProperty(nameof(PullRequest.MergedAt))?.SetValue(pr, DateTimeOffset.UtcNow.AddDays(-1));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Head))?.SetValue(pr, head);
+
+        gitHubMock.SearchMergedPullRequestsAsync("owner", "repo", Arg.Any<string>(), Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>())
+            .Returns(new[] { pr });
+        gitHubMock.GetRefShaAsync("owner", "repo", "autoupdate/pkg-cooldown", Arg.Any<CancellationToken>()).Returns("h110");
+        gitHubMock.GetBranchLatestCommitAsync("owner", "repo", "autoupdate/pkg-cooldown", Arg.Any<CancellationToken>())
+            .Returns(new BranchCommitInfo("h110", "bump", "aqua-rium", "bot@example.com", "web-flow", "noreply@github.com"));
+        gitHubMock.GetIssueCommentsAsync("owner", "repo", 110, Arg.Any<CancellationToken>()).Returns(Array.Empty<IssueComment>());
+
+        obsServiceMock.GetPackageServiceRevisionAsync("openruyi", "pkg-cooldown", Arg.Any<CancellationToken>()).Returns("aaaa1111bbbb2222");
+        obsServiceMock.GetPackageBuildResultAsync("openruyi", "pkg-cooldown", "riscv64", "riscv64", Arg.Any<CancellationToken>())
+            .Returns(new ObsPackageBuildResult("openruyi", "pkg-cooldown", "riscv64", "riscv64", ObsStatusCode.Succeeded, "succeeded"));
+        freshnessMock.GetPackageBuildFreshnessAsync("openruyi", "pkg-cooldown", "riscv64", "riscv64", Arg.Any<CancellationToken>())
+            .Returns(new ObsPackageBuildFreshness(true, "src-1", "src-1", DateTimeOffset.UtcNow, ObsStatusCode.Succeeded));
+
+        pagedSearchMock.SearchOpenIssuesByLabelAsync("owner", "repo", GitHubLabels.AutoUpdateBlocked, Arg.Any<CancellationToken>())
+            .Returns<Task<GitHubSearchPageResult<Issue>>>(_ => throw new InvalidOperationException("search failed"));
+
+        var verifier = new ObsPostMergeVerifier(
+            gitHubMock, obsServiceMock, options,
+            pagedIssueSearch: pagedSearchMock,
+            freshnessGateway: freshnessMock,
+            stateStore: stateStoreMock);
+
+        await verifier.VerifyMergedPullRequestsAsync("owner/repo");
+
+        await pagedSearchMock.Received(1).SearchOpenIssuesByLabelAsync("owner", "repo", GitHubLabels.AutoUpdateBlocked, Arg.Any<CancellationToken>());
+        stateStoreMock.DidNotReceive().ClearObsBlockCooldown("owner", "repo", "pkg-cooldown");
+    }
+
+    [Fact]
     public async Task VerifyMergedPullRequestsAsync_EmptyOwnBotLogins_FailsClosedForAuthoredPr()
     {
         var gitHubMock = Substitute.For<IGitHubService>();
@@ -1944,6 +2004,131 @@ public class ObsPostMergeVerifierTests
         await gitHubMock.Received(1).UpdateCommentAsync("openRuyi-Project", "openRuyi", 502L, Arg.Any<string>(), Arg.Any<CancellationToken>());
         await gitHubMock.Received(1).CreateCommentAsync("openRuyi-Project", "openRuyi", 401,
             Arg.Is<string>(b => b.Contains("### OBS Build Verification")), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task VerifyMergedPullRequestsAsync_UpdateThrowsAfterRemoteSuccess_SkipsFallbackCreate()
+    {
+        var gitHubMock = Substitute.For<IGitHubService>();
+        var obsServiceMock = Substitute.For<IObsBuildService>();
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("aqua-rium");
+        botIdentity.IsPatMode.Returns(false);
+
+        var options = Microsoft.Extensions.Options.Options.Create(new PackageUpdateOptions
+        {
+            TargetRepository = "openRuyi-Project/openRuyi",
+            DryRun = false,
+            Obs = new ObsOptions { Project = "openruyi", TargetRepository = "riscv64", TargetArch = "riscv64" }
+        });
+
+        var pr = (PullRequest)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(PullRequest));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Number))?.SetValue(pr, 402);
+        typeof(PullRequest).GetProperty(nameof(PullRequest.User))?.SetValue(pr, CreateBotUser("aqua-rium[bot]"));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Title))?.SetValue(pr, "SPECS: bump curl to 8.23.0");
+        typeof(PullRequest).GetProperty(nameof(PullRequest.MergeCommitSha))?.SetValue(pr, "sha402");
+
+        gitHubMock.SearchMergedPullRequestsAsync("openRuyi-Project", "openRuyi", Arg.Any<string>(), Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>())
+            .Returns(new[] { pr });
+        obsServiceMock.GetPackageServiceRevisionAsync("openruyi", "curl", Arg.Any<CancellationToken>())
+            .Returns("sha402");
+        obsServiceMock.GetPackageBuildResultAsync("openruyi", "curl", "riscv64", "riscv64", Arg.Any<CancellationToken>())
+            .Returns(new ObsPackageBuildResult("openruyi", "curl", "riscv64", "riscv64", ObsStatusCode.Succeeded, "succeeded"));
+
+        var botAuthor = CreateBotUser("aqua-rium[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botAuthor, AccountType.Bot);
+
+        var staleComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(staleComment, 503L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(staleComment, botAuthor);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(staleComment,
+            "### OBS Build Verification\n- **Status**: `Building` (`building`)\n- **Synchronized Commit**: `sha402`");
+
+        var updatedComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(updatedComment, 503L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(updatedComment, botAuthor);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(updatedComment,
+            "### OBS Build Verification\n- **Status**: `Succeeded` (`succeeded`)\n- **Synchronized Commit**: `sha402`");
+
+        gitHubMock.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 402, Arg.Any<CancellationToken>())
+            .Returns(new[] { staleComment }, new[] { updatedComment });
+        gitHubMock.UpdateCommentAsync("openRuyi-Project", "openRuyi", 503L, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new HttpRequestException("Response lost"));
+
+        var verifier = new ObsPostMergeVerifier(gitHubMock, obsServiceMock, options, botIdentity: botIdentity);
+        await verifier.VerifyMergedPullRequestsAsync("openRuyi-Project/openRuyi");
+
+        await gitHubMock.Received(1).UpdateCommentAsync("openRuyi-Project", "openRuyi", 503L, Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await gitHubMock.DidNotReceive().CreateCommentAsync("openRuyi-Project", "openRuyi", 402, Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task VerifyMergedPullRequestsAsync_RequeryThrows_RecordsHealthAndDefersFallbackCreate()
+    {
+        var gitHubMock = Substitute.For<IGitHubService>();
+        var obsServiceMock = Substitute.For<IObsBuildService>();
+        var botIdentity = Substitute.For<IBotIdentityProvider>();
+        botIdentity.GetBotLoginAsync(Arg.Any<CancellationToken>()).Returns("aqua-rium");
+        botIdentity.IsPatMode.Returns(false);
+
+        var options = Microsoft.Extensions.Options.Options.Create(new PackageUpdateOptions
+        {
+            TargetRepository = "openRuyi-Project/openRuyi",
+            DryRun = false,
+            Obs = new ObsOptions { Project = "openruyi", TargetRepository = "riscv64", TargetArch = "riscv64" }
+        });
+
+        var pr = (PullRequest)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(PullRequest));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Number))?.SetValue(pr, 403);
+        typeof(PullRequest).GetProperty(nameof(PullRequest.User))?.SetValue(pr, CreateBotUser("aqua-rium[bot]"));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Title))?.SetValue(pr, "SPECS: bump curl to 8.24.0");
+        typeof(PullRequest).GetProperty(nameof(PullRequest.MergeCommitSha))?.SetValue(pr, "sha403");
+
+        gitHubMock.SearchMergedPullRequestsAsync("openRuyi-Project", "openRuyi", Arg.Any<string>(), Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>())
+            .Returns(new[] { pr });
+        obsServiceMock.GetPackageServiceRevisionAsync("openruyi", "curl", Arg.Any<CancellationToken>())
+            .Returns("sha403");
+        obsServiceMock.GetPackageBuildResultAsync("openruyi", "curl", "riscv64", "riscv64", Arg.Any<CancellationToken>())
+            .Returns(new ObsPackageBuildResult("openruyi", "curl", "riscv64", "riscv64", ObsStatusCode.Succeeded, "succeeded"));
+
+        var botAuthor = CreateBotUser("aqua-rium[bot]");
+        typeof(User).GetProperty(nameof(User.Type))?.SetValue(botAuthor, AccountType.Bot);
+
+        var staleComment = (IssueComment)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(IssueComment));
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Id))?.SetValue(staleComment, 504L);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.User))?.SetValue(staleComment, botAuthor);
+        typeof(IssueComment).GetProperty(nameof(IssueComment.Body))?.SetValue(staleComment,
+            "### OBS Build Verification\n- **Status**: `Building` (`building`)\n- **Synchronized Commit**: `sha403`");
+
+        var commentReads = 0;
+        gitHubMock.GetIssueCommentsAsync("openRuyi-Project", "openRuyi", 403, Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                commentReads++;
+                if (commentReads == 1)
+                {
+                    return new[] { staleComment };
+                }
+
+                throw new HttpRequestException("comment list unavailable");
+            });
+        gitHubMock.UpdateCommentAsync("openRuyi-Project", "openRuyi", 504L, Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns<Task>(_ => throw new HttpRequestException("Response lost"));
+
+        var runtimeHealth = new RuntimeHealthState();
+        var verifier = new ObsPostMergeVerifier(
+            gitHubMock,
+            obsServiceMock,
+            options,
+            botIdentity: botIdentity,
+            runtimeHealth: runtimeHealth);
+
+        await verifier.VerifyMergedPullRequestsAsync("openRuyi-Project/openRuyi");
+
+        await gitHubMock.Received(1).UpdateCommentAsync("openRuyi-Project", "openRuyi", 504L, Arg.Any<string>(), Arg.Any<CancellationToken>());
+        await gitHubMock.DidNotReceive().CreateCommentAsync("openRuyi-Project", "openRuyi", 403, Arg.Any<string>(), Arg.Any<CancellationToken>());
+        var (lastError, _) = runtimeHealth.GetLastError();
+        Assert.Contains("re-query", lastError, StringComparison.OrdinalIgnoreCase);
     }
 
     private sealed class VerifierLogger(List<(Microsoft.Extensions.Logging.LogLevel Level, string Message)> entries)

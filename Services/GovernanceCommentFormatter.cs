@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using abaci_bot.Options;
 using Microsoft.Extensions.Options;
 
@@ -10,11 +11,229 @@ namespace abaci_bot.Services;
 /// Formats pull request comments using GitHub Flavored Markdown (GFM) alerts
 /// without emojis or internal task codes, defaulting to English with internationalization support.
 /// </summary>
-public class GovernanceCommentFormatter : IGovernanceCommentFormatter
+public partial class GovernanceCommentFormatter : IGovernanceCommentFormatter
 {
+    private const string RebuildGateCountMarkerToken = "abaci-bot:rebuild-gate:count=";
     public const string RebuildGateCommentMarker = "<!-- abaci-bot:rebuild-gate -->";
+    public const string RebuildGateCountMarkerPrefix = $"<!-- {RebuildGateCountMarkerToken}";
     public const string WipDraftTipMarker = "<!-- abaci-bot:wip-tip:draft -->";
     public const string WipReadyTipMarker = "<!-- abaci-bot:wip-tip:ready -->";
+
+    [GeneratedRegex(@"<!--\s*" + RebuildGateCountMarkerToken + @"\s*(\d+)\s*-->", RegexOptions.CultureInvariant)]
+    private static partial Regex RebuildGateCountMarkerRegex();
+
+    public static string FormatRebuildGateCountMarker(int affectedCount) =>
+        $"{RebuildGateCountMarkerPrefix}{affectedCount} -->";
+
+    internal static bool TryParseRebuildGateCount(string body, out int affectedCount)
+    {
+        affectedCount = 0;
+        if (string.IsNullOrEmpty(body))
+        {
+            return false;
+        }
+
+        var found = false;
+        (char Char, int Length)? activeFence = null;
+        var lines = body.Split('\n');
+        foreach (var rawLine in lines)
+        {
+            var leadingIndent = CountLeadingIndentColumns(rawLine);
+            var trimmed = rawLine.Trim();
+
+            if (activeFence is null)
+            {
+                if (leadingIndent <= 3 && trimmed.Length >= 3 && (trimmed[0] == '`' || trimmed[0] == '~'))
+                {
+                    var fenceChar = trimmed[0];
+                    var runLen = CountLeadingRun(trimmed, fenceChar);
+                    if (runLen >= 3 && (fenceChar != '`' || !trimmed[runLen..].Contains('`', StringComparison.Ordinal)))
+                    {
+                        activeFence = (fenceChar, runLen);
+                        continue;
+                    }
+                }
+            }
+            else
+            {
+                if (leadingIndent <= 3 && trimmed.Length >= activeFence.Value.Length && trimmed[0] == activeFence.Value.Char)
+                {
+                    var runLen = CountLeadingRun(trimmed, activeFence.Value.Char);
+                    if (runLen >= activeFence.Value.Length && runLen == trimmed.Length)
+                    {
+                        activeFence = null;
+                    }
+                }
+
+                continue;
+            }
+
+            if (trimmed.StartsWith('>'))
+            {
+                continue;
+            }
+
+            var matches = RebuildGateCountMarkerRegex().Matches(rawLine);
+            for (var i = matches.Count - 1; i >= 0; i--)
+            {
+                if (int.TryParse(matches[i].Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed))
+                {
+                    affectedCount = parsed;
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        if (!found && activeFence is not null)
+        {
+            for (var i = lines.Length - 1; i >= 0; i--)
+            {
+                var candidateTrimmed = lines[i].Trim();
+                if (candidateTrimmed.StartsWith("<!--", StringComparison.Ordinal) &&
+                    candidateTrimmed.EndsWith("-->", StringComparison.Ordinal))
+                {
+                    var candidateMatch = RebuildGateCountMarkerRegex().Match(candidateTrimmed);
+                    if (candidateMatch.Success)
+                    {
+                        var prevIndex = i - 1;
+                        while (prevIndex >= 0 && string.IsNullOrWhiteSpace(lines[prevIndex]))
+                        {
+                            prevIndex--;
+                        }
+
+                        if (prevIndex >= 0 &&
+                            string.Equals(lines[prevIndex].Trim(), RebuildGateCommentMarker, StringComparison.Ordinal) &&
+                            int.TryParse(candidateMatch.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedPair))
+                        {
+                            affectedCount = parsedPair;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!found)
+            {
+                for (var i = lines.Length - 1; i >= 0; i--)
+                {
+                    var tailTrimmed = lines[i].Trim();
+                    if (tailTrimmed.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    if (tailTrimmed.StartsWith("<!--", StringComparison.Ordinal) &&
+                        tailTrimmed.EndsWith("-->", StringComparison.Ordinal))
+                    {
+                        var tailMatch = RebuildGateCountMarkerRegex().Match(tailTrimmed);
+                        if (tailMatch.Success &&
+                            int.TryParse(tailMatch.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedTail))
+                        {
+                            affectedCount = parsedTail;
+                            found = true;
+                            break;
+                        }
+
+                        continue;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        return found;
+    }
+
+    private static int CountLeadingIndentColumns(string value)
+    {
+        var columns = 0;
+        foreach (var ch in value)
+        {
+            if (ch == ' ')
+            {
+                columns++;
+            }
+            else if (ch == '\t')
+            {
+                columns += 4;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        return columns;
+    }
+
+    private static int CountLeadingRun(string value, char ch)
+    {
+        var count = 0;
+        while (count < value.Length && value[count] == ch)
+        {
+            count++;
+        }
+
+        return count;
+    }
+
+    private static string SanitizeInlineCodeToken(string? value)
+    {
+        return NeutralizeHtmlComments(value ?? string.Empty)
+            .Replace("\r", " ", StringComparison.Ordinal)
+            .Replace("\n", " ", StringComparison.Ordinal)
+            .Replace("\u2028", " ", StringComparison.Ordinal)
+            .Replace("\u2029", " ", StringComparison.Ordinal)
+            .Replace('`', '\'');
+    }
+
+    private static string SanitizeInlineProse(string? value)
+    {
+        return (value ?? string.Empty)
+            .Replace("\r", " ", StringComparison.Ordinal)
+            .Replace("\n", " ", StringComparison.Ordinal)
+            .Replace("\u2028", " ", StringComparison.Ordinal)
+            .Replace("\u2029", " ", StringComparison.Ordinal)
+            .Replace("<", "&lt;", StringComparison.Ordinal)
+            .Replace(">", "&gt;", StringComparison.Ordinal)
+            .Replace("[", "\\[", StringComparison.Ordinal)
+            .Replace("]", "\\]", StringComparison.Ordinal);
+    }
+
+    private static string NormalizeCodeBlockContent(string? value)
+    {
+        return (value ?? string.Empty)
+            .Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace("\r", "\n", StringComparison.Ordinal)
+            .Replace("\u2028", "\n", StringComparison.Ordinal)
+            .Replace("\u2029", "\n", StringComparison.Ordinal);
+    }
+
+    private static string BuildSafeFence(string content)
+    {
+        var maxRun = 0;
+        var currentRun = 0;
+        foreach (var ch in content)
+        {
+            if (ch == '`')
+            {
+                currentRun++;
+                if (currentRun > maxRun)
+                {
+                    maxRun = currentRun;
+                }
+            }
+            else
+            {
+                currentRun = 0;
+            }
+        }
+
+        return new string('`', Math.Max(3, maxRun + 1));
+    }
 
     internal const string ConsolidatedOpenerEn =
         "Thank you for your contribution! We have identified a few points that require your attention:";
@@ -162,6 +381,16 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
         return string.IsNullOrWhiteSpace(trimmed) ? "abaci-bot" : trimmed;
     }
 
+    internal static string NeutralizeHtmlComments(string? value) =>
+        string.IsNullOrEmpty(value)
+            ? string.Empty
+            : value.Replace("<!--", "&lt;!--", StringComparison.Ordinal).Replace("-->", "--&gt;", StringComparison.Ordinal);
+
+    private static string NeutralizeHtmlCommentOpeners(string? value) =>
+        string.IsNullOrEmpty(value)
+            ? string.Empty
+            : value.Replace("<!--", "&lt;!--", StringComparison.Ordinal);
+
     public string FormatSpdxLicenseIssue(IReadOnlyList<(string File, string Expression, string Details)> issues, string? locale = null)
     {
         var isZh = IsChinese(locale);
@@ -174,7 +403,7 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
             sb.AppendLine("> 为帮助软件包元数据顺利通过合规检查，请将以下 Spec 文件中的 `License:` 更新为标准 SPDX 标识符：");
             foreach (var (file, expr, details) in issues)
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"> - `{file}`: 当前声明 `{expr}`（{details}）。");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"> - `{SanitizeInlineCodeToken(file)}`: 当前声明 `{SanitizeInlineCodeToken(expr)}`（{SanitizeInlineProse(details)}）。");
             }
             sb.AppendLine(">");
             sb.Append("> 您可以在 [SPDX License List](https://spdx.org/licenses/) 查询标准标识符并在方便时推送更新。");
@@ -185,7 +414,7 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
             sb.AppendLine("> To help keep package metadata compliant, please update the `License:` field(s) below to use standard SPDX identifiers:");
             foreach (var (file, expr, details) in issues)
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"> - `{file}`: declared `{expr}` ({details}).");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"> - `{SanitizeInlineCodeToken(file)}`: declared `{SanitizeInlineCodeToken(expr)}` ({SanitizeInlineProse(details)}).");
             }
             sb.AppendLine(">");
             sb.Append("> You can look up standard identifiers in the [SPDX License List](https://spdx.org/licenses/) and push an update whenever you're ready.");
@@ -261,7 +490,8 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
         IReadOnlyList<DocumentationLink>? referenceLinks = null)
     {
         var isZh = IsChinese(locale);
-        var pkgList = string.Join("`, `", packages);
+        var pkgList = string.Join("`, `", packages.Select(SanitizeInlineCodeToken));
+        var safeTargetBranch = SanitizeInlineCodeToken(targetBranch);
         var headerUrls = DocumentationLinkFormatter.ResolveLinks(_generalDocumentationLinks, isZh)
             .Select(l => l.Url)
             .ToHashSet(StringComparer.Ordinal);
@@ -276,7 +506,7 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
             sb.AppendLine("> **Rebuild 影响范围暂缓合并**");
             sb.AppendLine(CultureInfo.InvariantCulture, $"> 本次变更涉及基础软件包（`{pkgList}`），在下游反向依赖图中会影响 **{affectedCount}** 个软件包重构（暂缓阈值：{threshold}）。");
             sb.AppendLine(">");
-            sb.AppendLine(CultureInfo.InvariantCulture, $"> 为保障 `{targetBranch}` 分支稳定性，我们先将该 PR 的合并暂时置于等待状态（已标记 `Workflow: Blocked`），待维护者确认下游兼容后推进。");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"> 为保障 `{safeTargetBranch}` 分支稳定性，我们先将该 PR 的合并暂时置于等待状态（已标记 `Workflow: Blocked`），待维护者确认下游兼容后推进。");
             sb.AppendLine("> **后续步骤**：维护者会协调完成受影响下游软件包的隔离构建验证，确认通过后解除暂缓状态，外部贡献者无需进行额外环境配置。");
         }
         else
@@ -284,7 +514,7 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
             sb.AppendLine("> **Rebuild Impact Hold**");
             sb.AppendLine(CultureInfo.InvariantCulture, $"> Because changes to base packages (`{pkgList}`) trigger a cascading rebuild of **{affectedCount}** downstream packages in the reverse dependency graph (hold threshold: {threshold}),");
             sb.AppendLine(">");
-            sb.AppendLine(CultureInfo.InvariantCulture, $"> we place merges to `{targetBranch}` on hold (`Workflow: Blocked`) while maintainers verify downstream compatibility.");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"> we place merges to `{safeTargetBranch}` on hold (`Workflow: Blocked`) while maintainers verify downstream compatibility.");
             sb.AppendLine("> **Next Steps**: Maintainers will coordinate isolated downstream rebuild verification and lift the hold once checks pass—no extra setup is required from external contributors.");
         }
 
@@ -299,19 +529,22 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
         }
 
         sb.AppendLine(RebuildGateCommentMarker);
+        sb.AppendLine(FormatRebuildGateCountMarker(affectedCount));
         return sb.ToString().TrimEnd();
     }
 
     public string FormatAbiBreakingChange(string diffSnippet, string? locale = null)
     {
         var isZh = IsChinese(locale);
-        var snippet = diffSnippet;
+        var snippet = NormalizeCodeBlockContent(diffSnippet);
         if (snippet.Length > 1500)
         {
             snippet = isZh
                 ? snippet[..1500] + "\n... (输出过长已截断)"
                 : snippet[..1500] + "\n... (output truncated)";
         }
+        snippet = NeutralizeHtmlCommentOpeners(snippet);
+        var fence = BuildSafeFence(snippet);
 
         var sb = new StringBuilder();
         sb.AppendLine("> [!CAUTION]");
@@ -321,12 +554,12 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
             sb.AppendLine("> **检测到破坏性 ABI 变更**");
             sb.AppendLine("> 二进制比对发现共享库存在破坏性 ABI 修改（例如导出的公共符号缺失或 SONAME 变更）：");
             sb.AppendLine(">");
-            sb.AppendLine("> ```");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"> {fence}");
             foreach (var line in snippet.Split('\n'))
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"> {line.TrimEnd('\r')}");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"> {line}");
             }
-            sb.AppendLine("> ```");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"> {fence}");
             sb.AppendLine(">");
             sb.Append("> 依赖该动态库的下游软件包可能在运行时发生符号解析失败。请与维护者确认该破坏性变更是否符合预期，以便协调后续下游重构。");
         }
@@ -335,12 +568,12 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
             sb.AppendLine("> **ABI Breaking Change Detected**");
             sb.AppendLine("> Binary comparison detected incompatible ABI modifications in shared libraries (for example, missing exported symbols or SONAME changes):");
             sb.AppendLine(">");
-            sb.AppendLine("> ```");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"> {fence}");
             foreach (var line in snippet.Split('\n'))
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"> {line.TrimEnd('\r')}");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"> {line}");
             }
-            sb.AppendLine("> ```");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"> {fence}");
             sb.AppendLine(">");
             sb.Append("> Downstream packages depending on this library may encounter symbol resolution failures at runtime. Please confirm with maintainers whether this breaking ABI change is intended so downstream rebuilds can be coordinated.");
         }
@@ -351,13 +584,18 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
     public string FormatAbiCheckFailed(string reason, string? locale = null)
     {
         var isZh = IsChinese(locale);
-        var sanitizedReason = reason.Trim();
+        var sanitizedReason = NormalizeCodeBlockContent(reason).Trim();
         if (sanitizedReason.Length > 1000)
         {
             sanitizedReason = isZh
                 ? sanitizedReason[..1000] + "\n... (输出过长已截断)"
                 : sanitizedReason[..1000] + "\n... (output truncated)";
         }
+
+        var isMultiline = sanitizedReason.Contains('\n', StringComparison.Ordinal);
+        var formattedReason = isMultiline
+            ? NeutralizeHtmlCommentOpeners(sanitizedReason)
+            : SanitizeInlineProse(sanitizedReason);
 
         var sb = new StringBuilder();
         sb.AppendLine("> [!NOTE]");
@@ -366,20 +604,21 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
         {
             sb.AppendLine("> **ABI 自动比对未能完成**");
             sb.AppendLine("> 本 PR 的二进制 ABI 自动比对未能完整执行（这并不意味着您的变更存在问题）：");
-            if (sanitizedReason.Contains('\n'))
+            if (isMultiline)
             {
+                var fence = BuildSafeFence(formattedReason);
                 sb.AppendLine("> - 原因：");
                 sb.AppendLine(">");
-                sb.AppendLine("> ```");
-                foreach (var line in sanitizedReason.Split('\n'))
+                sb.AppendLine(CultureInfo.InvariantCulture, $"> {fence}");
+                foreach (var line in formattedReason.Split('\n'))
                 {
-                    sb.AppendLine(CultureInfo.InvariantCulture, $"> {line.TrimEnd('\r')}");
+                    sb.AppendLine(CultureInfo.InvariantCulture, $"> {line}");
                 }
-                sb.AppendLine("> ```");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"> {fence}");
             }
             else
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"> - 原因：{sanitizedReason}");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"> - 原因：{formattedReason}");
             }
             sb.AppendLine(">");
             sb.Append("> 本 PR 已标记 `Status: ABI Unverified`，维护者可按需检查构建产物或基线软件包。");
@@ -388,20 +627,21 @@ public class GovernanceCommentFormatter : IGovernanceCommentFormatter
         {
             sb.AppendLine("> **ABI Comparison Not Completed**");
             sb.AppendLine("> We couldn't complete the automated binary ABI comparison for this pull request (this is not necessarily an issue with your changes):");
-            if (sanitizedReason.Contains('\n'))
+            if (isMultiline)
             {
+                var fence = BuildSafeFence(formattedReason);
                 sb.AppendLine("> - Reason:");
                 sb.AppendLine(">");
-                sb.AppendLine("> ```");
-                foreach (var line in sanitizedReason.Split('\n'))
+                sb.AppendLine(CultureInfo.InvariantCulture, $"> {fence}");
+                foreach (var line in formattedReason.Split('\n'))
                 {
-                    sb.AppendLine(CultureInfo.InvariantCulture, $"> {line.TrimEnd('\r')}");
+                    sb.AppendLine(CultureInfo.InvariantCulture, $"> {line}");
                 }
-                sb.AppendLine("> ```");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"> {fence}");
             }
             else
             {
-                sb.AppendLine(CultureInfo.InvariantCulture, $"> - Reason: {sanitizedReason}");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"> - Reason: {formattedReason}");
             }
             sb.AppendLine(">");
             sb.Append("> This pull request has been marked `Status: ABI Unverified`. Maintainers can inspect the build artifacts or baseline packages if needed.");

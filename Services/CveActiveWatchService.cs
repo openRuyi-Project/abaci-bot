@@ -12,8 +12,30 @@ namespace abaci_bot.Services;
 /// Dispatches batch OSV scanning across package catalog, aggregates outstanding CVEs per package,
 /// and closes issues automatically when subsequent scans confirm the vulnerabilities are resolved.
 /// </summary>
+[ModuleDoc(
+    Slug = "cve-active-watch",
+    DisplayName = "Active CVE Watch",
+    Summary = "Periodically scans package catalog against OSV and NVD to file and update security tracking issues.",
+    OptionsSection = "CveActiveWatch",
+    AdvancedDocPath = "../advanced/cve-scanning.md",
+    Triggers = ["schedule (CheckIntervalHours)"],
+    Writes = ["issues", "comments", "labels"],
+    Permissions = ["Issues: read & write", "Contents: read"],
+    Kind = ModuleDocKind.Service,
+    DisplayOrder = 150)]
 public class CveActiveWatchService : BackgroundService
 {
+    public static IReadOnlyCollection<string> ManagedLabels { get; } =
+    [
+        GitHubLabels.VulnerabilityDetected,
+        GitHubLabels.VulnerabilityResolved,
+        GitHubLabels.Severity1,
+        GitHubLabels.Severity2,
+        GitHubLabels.Severity3,
+        GitHubLabels.Severity4,
+        GitHubLabels.StatusStaleExempt
+    ];
+
     internal const string HealthSourceName = "CveActiveWatch";
     internal const int MaxConsecutiveRewindsPerPackage = 3;
     private const string CursorStateKey = "cve-active-watch";
@@ -556,6 +578,7 @@ public class CveActiveWatchService : BackgroundService
                 _logger?.LogWarning(
                     "Deferring new vulnerability issue creation for {Package} because the open issue index was truncated.",
                     finding.PackageName);
+                return false;
             }
             else
             {

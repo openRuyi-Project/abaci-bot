@@ -1,92 +1,73 @@
-# Stale Lifecycle Service
+# Stale Lifecycle
 
-Runs background evaluation sweeps across monitored repositories to mark and automatically close abandoned issues and pull requests.
+Monitors inactive issues and pull requests, applies `Status: Stale`, and closes abandoned items after a grace period.
 
----
+<!-- docs:begin at-a-glance -->
+| Item | Value |
+|---|---|
+| Triggers | `pull_request.synchronize`, `pull_request.reopened`, `pull_request_review.submitted`, `pull_request_review_comment.created`, `issue_comment.created`, `schedule (CheckIntervalHours)` |
+| Writes | labels, comments, issues (close) |
+| Defaults | `Enabled=false`, `DryRun=true` |
+| Permissions | Issues: read & write, Pull requests: read & write |
+<!-- docs:end at-a-glance -->
 
-## 1. Purpose and Trigger Events
+## Quick start
 
-Prevents issue trackers and PR queues from accumulating inactive or abandoned items. Operates as an independent scheduled background daemon (`IHostedService`), paired with the `StaleUnstaleModule` webhook handler (Priority: 12), which uses `BotDetectionOptions`, `IBotIdentityProvider` (live App/PAT identity), and `PackageUpdate:BotLogin` (fallback when live identity is absent) to exclude bot activity when automatically un-staling active PRs.
-
-### Trigger Mechanism
-- Periodic timer configured by `CheckIntervalHours` (default: every 24 hours).
-- Does not rely on incoming webhook events.
-
----
-
-## 2. Evaluation Logic and Workflow
-
-```mermaid
-flowchart TD
-    Start["Scheduled Sweep Timer"] --> Scan["Scan Monitored Repositories"]
-    Scan --> CheckItem["Evaluate Issue / PR"]
-    CheckItem --> Exempt{"Has ExemptLabels OR Updated recently?"}
-    Exempt -- Yes --> Skip["Skip Item"]
-    Exempt -- No --> StaleCheck{"Already marked Status: Stale?"}
-    StaleCheck -- No --> Inactive{"Inactive for >= StaleDays?"}
-    Inactive -- Yes --> MarkStale["Add Status: Stale<br>Post Stale Comment"]
-    Inactive -- No --> Skip
-    StaleCheck -- Yes --> Grace{"Inactive for >= CloseDays after Stale?"}
-    Grace -- Yes --> CloseItem["Close Item<br>Post Close Comment"]
-    Grace -- No --> Skip
-```
-
----
-
-## 3. Managed Labels and Mutex Group
-
-- `Status: Stale`: Applied to inactive items after `StaleDays`. When applied via `LabelMutexEngine` (Group 7: Attention Freshness State), any mutually exclusive `Status: New` label on the item is automatically scheduled for removal while leaving `Status: stale-exempt` untouched.
-- `Status: stale-exempt`: Protection label (orthogonal to Group 7). Any item carrying this label (or other labels in `ExemptLabels`) is skipped during evaluation sweeps.
-
----
-
-## 4. Configuration Options
-
-Configured under the `StaleLifecycle` JSON section:
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `Enabled` | `bool` | `false` | Master toggle for the background worker. Must be set to `true` to activate. |
-| `DryRun` | `bool` | `true` | When `true`, candidates are logged without mutating labels or closing items. |
-| `MonitoredRepositories` | `string[]` | `[]` | Explicit list of repositories in `"owner/repo"` format to scan. |
-| `ExcludedRepositories` | `string[]` | `[]` | Repositories explicitly excluded from sweeps. |
-| `StaleDays` | `int` | `30` | Inactivity threshold in days before applying `Status: Stale`. |
-| `CloseDays` | `int` | `7` | Grace period in days before closing a stale item. |
-| `ExemptLabels` | `string[]` | `["Status: stale-exempt", "Workflow: Blocked", "Security", "Epic"]` | Labels exempting an item from stale sweeps. |
-| `StaleCommentTemplate` | `string` | Standard message | Notification posted upon marking as stale. Placeholders: `{StaleDays}`, `{CloseDays}`. |
-| `CloseCommentTemplate` | `string` | Standard message | Notification posted upon automatic closure. Placeholders: `{CloseDays}`. |
-| `CheckIntervalHours` | `int` | `24` | Interval in hours between sweeps. |
-| `RequestThrottleMilliseconds` | `int` | `500` | Delay between consecutive API calls to prevent secondary rate limit throttling. |
-| `MinRateLimitRemaining` | `int` | `100` | Core API quota threshold; sweeps halt if quota drops below this value. |
-| `DocumentationLinks` | `DocumentationLink[]` | `[]` | Max 5 unique non-empty URL strings (rendered verbatim) (`Title`, optional `TitleZh`, `Url`) appended to stale warning and auto-close comments. |
-
----
-
-## 5. Failure Handling and Fallback Semantics
-
-- **Primary Quota Backoff & Secondary Rate Limit Handling**: Before scanning each repository, if Core or Search remaining quota is below watermark, `StaleLifecycleService` waits until GitHub's `reset` timestamp plus a 1-second skew buffer (up to a 30-minute `MaxResetWaitThreshold`; if `serverDelay > 30 minutes`, the service aborts the repository sweep immediately rather than waiting; if GitHub omits the reset timestamp, it falls back to the 60-second `RetryDelay`, max 3 retries). If GitHub returns HTTP 403 secondary/abuse rate limit exceptions or HTTP 429 during a sweep, the service aborts the current sweep immediately and logs the server `Retry-After` (or 60 s minimum).
-- **Mutex-Safe Stale & Auto-Close Label Reconciliation**: When applying `Status: Stale` on an item carrying conflicting Group 7 labels (such as `Status: New`), `StaleLifecycleService` removes all conflicting labels computed by `LabelMutexEngine` before adding `Status: Stale` (with a 1-pass state-refresh recovery attempt if a write fails mid-flight), preventing `Status: New` and `Status: Stale` from ever coexisting on the same item. Before auto-closing, it removes pre-existing conflicting Group 7 labels while **preserving `Status: Stale`**; `NotFoundException` (404) is treated as idempotent success, while any other removal failure defers `CloseIssueAsync` so an issue never closes with conflicting labels still attached.
-- **Fail-Safe Dry Run**: Starts in `DryRun = true` and `Enabled = false` by default to prevent unintended bulk mutations upon initial deployment.
-
----
-
-## 6. Minimal Configuration Example
+1. Enable `StaleLifecycle` in `appsettings.json` and list target repositories in `MonitoredRepositories`.
+2. Keep `DryRun: true` first to preview stale candidates in logs before enabling live writes.
 
 ```json
 {
   "StaleLifecycle": {
     "Enabled": true,
-    "DryRun": false,
-    "MonitoredRepositories": [ "openRuyi-Project/openRuyi" ],
+    "DryRun": true,
+    "MonitoredRepositories": ["openRuyi-Project/openRuyi"],
     "StaleDays": 30,
-    "CloseDays": 7,
-    "ExemptLabels": [ "Status: stale-exempt", "Workflow: Blocked" ]
+    "CloseDays": 7
   }
 }
 ```
 
----
+## What you will see
 
-## 7. Relevant Test Suites
+<!-- docs:begin labels -->
+| Label | Mutex Group |
+|---|---|
+| `Status: Stale` | Attention Freshness |
+<!-- docs:end labels -->
 
-- `tests/abaci-bot.Tests/StaleLifecycleServiceTests.cs`
+Related state labels: `Status: stale-exempt` (honored as exempt; written by Package Update and Active CVE Watch).
+
+```text
+Inactive for 30 days -> adds Status: Stale + posts warning comment
+Inactive 7 more days -> closes issue/PR + posts close notice
+Human commit, reopen, review, or comment -> removes Status: Stale immediately (title/body edits and labeling do not un-stale)
+```
+
+## Configuration
+
+<!-- docs:begin configuration-basic -->
+| Option | Type | Default | Range / Allowed | Description |
+|---|---|---|---|---|
+| `StaleLifecycle:Enabled` | `bool` | `false` | — | Master toggle for the background stale management worker. |
+| `StaleLifecycle:DryRun` | `bool` | `true` | — | Safety dry-run switch preventing live GitHub writes. |
+| `StaleLifecycle:MonitoredRepositories` | `string[]` | `[]` | — | Repositories monitored for stale lifecycle sweeps. Empty/zero: no repository is scanned, so the worker is effectively idle. |
+| `StaleLifecycle:ExcludedRepositories` | `string[]` | `[]` | — | Repositories explicitly excluded from stale management (takes precedence over MonitoredRepositories). Empty/zero: nothing is excluded; entries here win over MonitoredRepositories. |
+| `StaleLifecycle:StaleDays` | `int` | `30` | 1..3650 days | Inactive days before an issue or PR is marked with Status: Stale (also used in dry-run candidate previews). Empty/zero: values outside 1..3650 are rejected by startup validation. |
+| `StaleLifecycle:CloseDays` | `int` | `7` | 1..3650 days | Grace period in days after Status: Stale before automatic closure (anchored by the stale comment). Empty/zero: values outside 1..3650 are rejected by startup validation. |
+| `StaleLifecycle:ExemptLabels` | `string[]` | `["Status: stale-exempt","Workflow: Blocked","Security","Epic"]` | — | Labels that exempt an issue or PR from stale marking and closure. Empty/zero: no label protects an item from stale processing. |
+<!-- docs:end configuration-basic -->
+
+See [internals/stale-lifecycle.md](../internals/stale-lifecycle.md) and [appsettings.demo.jsonc](../../appsettings.demo.jsonc) for advanced tuning options (`CheckIntervalHours`, `MinRateLimitRemaining`, templates).
+
+## Troubleshooting
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| No items marked stale | `DryRun` is `true` or `MonitoredRepositories` is empty | Check `DryRun` and repository list in `appsettings.json` |
+| Protected issue marked stale | Missing `Status: stale-exempt` or exempt label | Add `Status: stale-exempt` or update `ExemptLabels` |
+| Sweep skipped | Remaining GitHub API rate limit below `MinRateLimitRemaining` | Wait for quota reset or adjust `MinRateLimitRemaining` |
+
+## Internals
+
+Sweep scheduling, rate-limit guards, and un-stale triggers are documented in [internals/stale-lifecycle.md](../internals/stale-lifecycle.md).

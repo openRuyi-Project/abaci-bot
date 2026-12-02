@@ -1,7 +1,10 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
+using abaci_bot.Modules;
 using abaci_bot.Options;
+using abaci_bot.Pipelines;
 using abaci_bot.Services;
+using Microsoft.Extensions.Hosting;
 using Xunit;
 
 namespace abaci_bot.Tests;
@@ -14,24 +17,6 @@ public class DocumentationContractTests
 {
     private static readonly string RepoRoot = Path.GetFullPath(Path.Combine(
         AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-
-    private static readonly Dictionary<Type, string> OptionDocs = new()
-    {
-        [typeof(TargetClassificationOptions)] = "docs/modules/target-classification.md",
-        [typeof(ChangeTypeClassificationOptions)] = "docs/modules/change-type.md",
-        [typeof(StaleLifecycleOptions)] = "docs/modules/stale-lifecycle.md",
-        [typeof(SpdxComplianceOptions)] = "docs/modules/spdx-compliance.md",
-        [typeof(CveSecurityOptions)] = "docs/modules/vulnerability.md",
-        [typeof(RebuildImpactOptions)] = "docs/modules/rebuild-impact.md",
-        [typeof(AbiComplianceOptions)] = "docs/modules/abi-compliance.md",
-        [typeof(BotDetectionOptions)] = "docs/modules/workflow-state.md",
-        [typeof(FileCacheOptions)] = "docs/configuration.md",
-        [typeof(PackageUpdateOptions)] = "docs/modules/package-update.md",
-        [typeof(CveActiveWatchOptions)] = "docs/modules/cve-active-watch.md",
-        [typeof(MilestoneSyncOptions)] = "docs/modules/milestone-sync.md",
-        [typeof(ConversationGuardOptions)] = "docs/modules/conversation-guard.md",
-        [typeof(WipDraftOptions)] = "docs/modules/wip-draft.md"
-    };
 
     private static readonly Dictionary<string, string> ModuleDocs = new()
     {
@@ -179,29 +164,6 @@ public class DocumentationContractTests
     }
 
     [Fact]
-    public void EveryOptionProperty_IsMentionedInItsModuleDocumentation()
-    {
-        var failures = new List<string>();
-
-        foreach (var (type, relativePath) in OptionDocs)
-        {
-            var path = Path.Combine(RepoRoot, relativePath);
-            Assert.True(File.Exists(path), $"{relativePath} does not exist");
-            var text = File.ReadAllText(path);
-
-            var properties = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-                .Where(property => property.CanRead && property.CanWrite)
-                .Select(property => property.Name);
-
-            failures.AddRange(properties
-                .Where(property => !text.Contains(property, StringComparison.Ordinal))
-                .Select(property => $"{type.Name}.{property} missing from {relativePath}"));
-        }
-
-        Assert.True(failures.Count == 0, "Options missing from documentation:\n" + string.Join("\n", failures));
-    }
-
-    [Fact]
     public void ModulePrioritiesAndRegistrations_MatchArchitectureTable()
     {
         var documented = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -236,18 +198,149 @@ public class DocumentationContractTests
     }
 
     [Fact]
+    public void EveryOptionProperty_IsMentionedInItsDocumentation()
+    {
+        var nonModuleOptionDocs = new Dictionary<Type, string[]>
+        {
+            [typeof(BotDetectionOptions)] = ["docs/modules/workflow-state.md"],
+            [typeof(FileCacheOptions)] = ["docs/configuration.md"],
+            [typeof(WebhookDispatcherOptions)] = ["docs/architecture.md"]
+        };
+
+        var moduleSectionDocs = ModuleDocsGenerator.DiscoverModuleDocs()
+            .Where(entry => !string.IsNullOrWhiteSpace(entry.Attribute.OptionsSection))
+            .GroupBy(entry => entry.Attribute.OptionsSection!, StringComparer.Ordinal)
+            .ToDictionary(
+                g => g.Key,
+                g => g.SelectMany(e => new[]
+                {
+                    $"docs/modules/{e.Attribute.Slug}.md",
+                    $"docs/internals/{e.Attribute.Slug}.md"
+                }).Distinct(StringComparer.Ordinal).ToArray(),
+                StringComparer.Ordinal);
+
+        var sectionsByTypeName = ConfigSchemaCatalog.BuildSections()
+            .Where(s => s.DefaultsSource.StartsWith("Options/", StringComparison.Ordinal))
+            .ToDictionary(
+                s => Path.GetFileNameWithoutExtension(s.DefaultsSource),
+                s => s.SectionName,
+                StringComparer.Ordinal);
+
+        var failures = new List<string>();
+
+        foreach (var type in ConfigSchemaCatalog.GetKnownRootOptionsTypes())
+        {
+            string[]? targetDocs = null;
+            if (nonModuleOptionDocs.TryGetValue(type, out var explicitDocs))
+            {
+                targetDocs = explicitDocs;
+            }
+            else if (sectionsByTypeName.TryGetValue(type.Name, out var sectionName)
+                && moduleSectionDocs.TryGetValue(sectionName, out var mappedModuleDocs))
+            {
+                targetDocs = mappedModuleDocs;
+            }
+
+            if (targetDocs == null)
+            {
+                failures.Add($"{type.Name} is not mapped to any documentation page.");
+                continue;
+            }
+
+            var combinedText = string.Join("\n", targetDocs.Select(relativePath =>
+            {
+                var path = Path.Combine(RepoRoot, relativePath);
+                Assert.True(File.Exists(path), $"{relativePath} does not exist");
+                return File.ReadAllText(path);
+            }));
+
+            var properties = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(property => property.CanRead && property.CanWrite)
+                .Select(property => property.Name);
+
+            failures.AddRange(properties
+                .Where(property => !combinedText.Contains(property, StringComparison.Ordinal))
+                .Select(property => $"{type.Name}.{property} missing from {string.Join(", ", targetDocs)}"));
+        }
+
+        Assert.True(failures.Count == 0, "Options missing from documentation:\n" + string.Join("\n", failures));
+    }
+
+    [Fact]
     public void BackgroundServices_AreDocumentedInArchitecture()
     {
         var architecture = File.ReadAllText(Path.Combine(RepoRoot, "docs", "architecture.md"));
-        var hosted = Regex.Matches(
-                File.ReadAllText(Path.Combine(RepoRoot, "Program.cs")),
-                @"AddHostedService<(\w+)>")
-            .Select(match => match.Groups[1].Value);
+        var programText = File.ReadAllText(Path.Combine(RepoRoot, "Program.cs"));
+        var hosted = new HashSet<string>(StringComparer.Ordinal);
+        foreach (Match match in Regex.Matches(programText, @"AddHostedService<([A-Za-z0-9_]+)>"))
+        {
+            hosted.Add(match.Groups[1].Value);
+        }
+        foreach (Match match in Regex.Matches(programText, @"AddHostedService\([^)]*GetRequiredService<([A-Za-z0-9_]+)>"))
+        {
+            hosted.Add(match.Groups[1].Value);
+        }
+
+        var hostedServiceInterface = typeof(IHostedService);
+        var expectedHostedServices = typeof(ModuleDocAttribute).Assembly
+            .GetTypes()
+            .Where(t => !t.IsAbstract && !t.IsInterface && hostedServiceInterface.IsAssignableFrom(t))
+            .Select(t => t.Name)
+            .ToHashSet(StringComparer.Ordinal);
+
+        Assert.True(
+            hosted.SetEquals(expectedHostedServices),
+            $"Program.cs AddHostedService registrations [{string.Join(", ", hosted.Order())}] != IHostedService types [{string.Join(", ", expectedHostedServices.Order())}].");
 
         foreach (var service in hosted)
         {
             Assert.Contains($"### {service}", architecture, StringComparison.Ordinal);
         }
+    }
+
+    [Theory]
+    [InlineData("docs/modules/bot-control-plane.md", "LocalApplicationData/abaci-bot")]
+    [InlineData("docs/modules/bot-control-plane.md", "$XDG_DATA_HOME/abaci-bot")]
+    [InlineData("docs/modules/bot-control-plane.md", "$HOME/.local/share/abaci-bot")]
+    [InlineData("docs/modules/bot-control-plane.md", "<temp>/abaci-bot-state")]
+    [InlineData("docs/modules/bot-control-plane.md", "en-*")]
+    [InlineData("docs/modules/bot-control-plane.md", "zh-*")]
+    [InlineData("docs/modules/bot-control-plane.md", "0..1440")]
+    [InlineData("docs/modules/conversation-guard.md", "1..60")]
+    [InlineData("docs/modules/conversation-guard.md", "1..72")]
+    [InlineData("docs/internals/conversation-guard.md", "1..500")]
+    [InlineData("docs/modules/conversation-guard.md", "7..365")]
+    [InlineData("docs/modules/milestone-sync.md", "1..168")]
+    [InlineData("docs/modules/milestone-sync.md", "1..28")]
+    [InlineData("docs/modules/milestone-sync.md", "1..365")]
+    [InlineData("docs/modules/workflow-state.md", "BotDetection:Whitelist")]
+    [InlineData("docs/modules/conversation-guard.md", "Unarchive pull request")]
+    [InlineData("docs/modules/conversation-guard.md", "gh api graphql")]
+    [InlineData("docs/modules/conversation-guard.md", "lock yes")]
+    [InlineData("docs/modules/conversation-guard.md", "archive confirm")]
+    [InlineData("docs/modules/rebuild-impact.md", "\"Direct\"")]
+    public void RequiredOperationalFacts_ArePresentInDocumentation(string relativePath, string expectedToken)
+    {
+        var fullPath = Path.Combine(RepoRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        Assert.True(File.Exists(fullPath), $"{relativePath} does not exist.");
+
+        var text = File.ReadAllText(fullPath);
+        Assert.Contains(expectedToken, text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RebuildImpactModule_RebuildTierLabels_MatchLabelMutexEngine()
+    {
+        var mutexGroup = new LabelMutexEngine().NamedMutexGroups
+            .Single(g => string.Equals(g.Name, "Rebuild", StringComparison.Ordinal));
+
+        Assert.True(
+            mutexGroup.Labels.SetEquals(RebuildImpactModule.RebuildTierLabels),
+            "RebuildImpactModule.RebuildTierLabels must match LabelMutexEngine Rebuild Tier group.");
+        Assert.Contains(GitHubLabels.WorkflowBlocked, new RebuildImpactModule(
+            NSubstitute.Substitute.For<IRpmDependencyService>(),
+            Microsoft.Extensions.Options.Options.Create(new RebuildImpactOptions()),
+            NSubstitute.Substitute.For<IRebuildVerificationOrchestrator>()).ManagedLabels);
     }
 
     [Fact]
@@ -327,15 +420,6 @@ public class DocumentationContractTests
         foreach (var file in Directory.GetFiles(Path.Combine(RepoRoot, "Modules"), "*Module.cs", SearchOption.TopDirectoryOnly))
         {
             var module = Path.GetFileNameWithoutExtension(file);
-
-            // Modules that share a documentation page or use a non-standard trigger layout
-            // are covered by their own subsection, not the page-level `### Trigger Events`.
-            if (module is "WorkflowStateModule" or "ShinyNewPrModule" or "StaleUnstaleModule"
-                || !ModuleDocs.TryGetValue(module, out var relativePath))
-            {
-                continue;
-            }
-
             var code = File.ReadAllText(file);
             var shouldProcess = Regex.Match(
                 code,
@@ -343,39 +427,123 @@ public class DocumentationContractTests
                 RegexOptions.Singleline);
             if (!shouldProcess.Success)
             {
+                failures.Add($"{module}: Could not locate ShouldProcess method.");
                 continue;
             }
 
-            var codeActions = Regex.Matches(shouldProcess.Groups["body"].Value, @"PullRequestAction\.(\w+)")
+            var body = shouldProcess.Groups["body"].Value;
+            var codeActions = Regex.Matches(body, @"PullRequestAction\.(\w+)")
                 .Select(match => ToSnakeCase(match.Groups[1].Value))
                 .ToHashSet(StringComparer.Ordinal);
-            if (codeActions.Count == 0)
+
+            var moduleType = typeof(ModuleDocAttribute).Assembly.GetType($"abaci_bot.Modules.{module}");
+            var docAttr = moduleType?.GetCustomAttribute<ModuleDocAttribute>(inherit: false);
+            if (docAttr == null)
             {
+                failures.Add($"{module}: Missing [ModuleDoc] attribute.");
                 continue;
             }
 
-            var docsPath = Path.Combine(RepoRoot, relativePath);
-            var docs = File.ReadAllText(docsPath);
-            var trigger = Regex.Match(docs, @"### Trigger Events(?<body>.*?)(\n---|\n## )", RegexOptions.Singleline);
-            if (!trigger.Success)
-            {
-                continue;
-            }
-
-            var list = Regex.Match(trigger.Groups["body"].Value, @"`pull_request`\s*\(([^)]*)\)");
-            if (!list.Success)
-            {
-                continue;
-            }
-
-            var documented = Regex.Matches(list.Groups[1].Value, "`([^`]+)`")
-                .Select(match => match.Groups[1].Value.Trim())
+            var documentedPrActions = docAttr.Triggers
+                .Where(t => t.StartsWith("pull_request.", StringComparison.Ordinal))
+                .Select(t => t["pull_request.".Length..].Split(' ', '(')[0].Trim())
                 .ToHashSet(StringComparer.Ordinal);
 
-            if (!documented.SetEquals(codeActions))
+            if (!documentedPrActions.SetEquals(codeActions))
             {
                 failures.Add(
-                    $"{relativePath}: documented [{string.Join(", ", documented.Order())}] != code [{string.Join(", ", codeActions.Order())}]");
+                    $"{module}: [ModuleDoc].Triggers pull_request [{string.Join(", ", documentedPrActions.Order())}] != ShouldProcess [{string.Join(", ", codeActions.Order())}]");
+            }
+
+            var docIcActions = docAttr.Triggers
+                .Where(t => t.StartsWith("issue_comment.", StringComparison.Ordinal))
+                .Select(t => t["issue_comment.".Length..].Split(' ', '(')[0].Trim())
+                .ToHashSet(StringComparer.Ordinal);
+            var icActions = Regex.IsMatch(body, @"\bPullRequestEventType\.IssueComment\b")
+                ? Regex.Matches(body, @"IssueCommentAction\.(\w+)")
+                    .Select(m => ToSnakeCase(m.Groups[1].Value))
+                    .ToHashSet(StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+            if (!docIcActions.SetEquals(icActions))
+            {
+                failures.Add($"{module}: issue_comment [{string.Join(", ", docIcActions.Order())}] != ShouldProcess [{string.Join(", ", icActions.Order())}]");
+            }
+
+            var docRevActions = docAttr.Triggers
+                .Where(t => t.StartsWith("pull_request_review.", StringComparison.Ordinal))
+                .Select(t => t["pull_request_review.".Length..].Split(' ', '(')[0].Trim())
+                .ToHashSet(StringComparer.Ordinal);
+            var revActions = Regex.IsMatch(body, @"\bPullRequestEventType\.Review\b")
+                ? Regex.Matches(body, @"PullRequestReviewAction\.(\w+)")
+                    .Select(m => ToSnakeCase(m.Groups[1].Value))
+                    .ToHashSet(StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+            if (!docRevActions.SetEquals(revActions))
+            {
+                failures.Add($"{module}: pull_request_review [{string.Join(", ", docRevActions.Order())}] != ShouldProcess [{string.Join(", ", revActions.Order())}]");
+            }
+
+            var docRcActions = docAttr.Triggers
+                .Where(t => t.StartsWith("pull_request_review_comment.", StringComparison.Ordinal))
+                .Select(t => t["pull_request_review_comment.".Length..].Split(' ', '(')[0].Trim())
+                .ToHashSet(StringComparer.Ordinal);
+            var rcActions = Regex.IsMatch(body, @"\bPullRequestEventType\.ReviewComment\b")
+                ? Regex.Matches(body, @"PullRequestReviewCommentAction\.(\w+)")
+                    .Select(m => ToSnakeCase(m.Groups[1].Value))
+                    .ToHashSet(StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+            if (!docRcActions.SetEquals(rcActions))
+            {
+                failures.Add($"{module}: pull_request_review_comment [{string.Join(", ", docRcActions.Order())}] != ShouldProcess [{string.Join(", ", rcActions.Order())}]");
+            }
+
+            var hasAbiResult = body.Contains("AbiResult != null", StringComparison.Ordinal);
+            var hasWorkflowRun = docAttr.Triggers.Contains("workflow_run.completed", StringComparer.Ordinal);
+            if (hasAbiResult != hasWorkflowRun)
+            {
+                failures.Add($"{module}: workflow_run.completed trigger ({hasWorkflowRun}) != ShouldProcess AbiResult ({hasAbiResult}).");
+            }
+        }
+
+        var sectionsByName = ConfigSchemaCatalog.BuildSections()
+            .ToDictionary(s => s.SectionName, s => s, StringComparer.Ordinal);
+        foreach (var entry in ModuleDocsGenerator.DiscoverModuleDocs())
+        {
+            if (entry.Attribute.Kind == ModuleDocKind.Service)
+            {
+                var nonSchedule = entry.Attribute.Triggers
+                    .Where(t => !Regex.IsMatch(t, @"^schedule\s*\([^)]+\)$", RegexOptions.CultureInvariant))
+                    .ToList();
+                if (nonSchedule.Count > 0)
+                {
+                    failures.Add($"{entry.ImplementingType.Name}: service Kind=Service declares non-schedule triggers [{string.Join(", ", nonSchedule)}].");
+                }
+            }
+
+            foreach (var trigger in entry.Attribute.Triggers)
+            {
+                var schedMatch = Regex.Match(trigger, @"^schedule\s*\(([^)]+)\)$", RegexOptions.CultureInvariant);
+                if (!schedMatch.Success)
+                {
+                    continue;
+                }
+
+                var optionName = schedMatch.Groups[1].Value.Trim();
+                var schedField = !string.IsNullOrWhiteSpace(entry.Attribute.OptionsSection) &&
+                                 sectionsByName.TryGetValue(entry.Attribute.OptionsSection, out var section)
+                    ? section.Fields.FirstOrDefault(f => string.Equals(f.Name, optionName, StringComparison.Ordinal))
+                    : null;
+                var isTimeInterval = schedField != null &&
+                    schedField.Kind is ConfigFieldKind.Integer or ConfigFieldKind.Number &&
+                    (schedField.Name.EndsWith("Hours", StringComparison.Ordinal) ||
+                     schedField.Name.EndsWith("Minutes", StringComparison.Ordinal) ||
+                     schedField.Name.EndsWith("Seconds", StringComparison.Ordinal) ||
+                     (schedField.Unit?.Contains("hour", StringComparison.OrdinalIgnoreCase) ?? false));
+                if (!isTimeInterval)
+                {
+                    failures.Add(
+                        $"{entry.ImplementingType.Name}: schedule trigger '{trigger}' must reference a time-interval property in section '{entry.Attribute.OptionsSection}'.");
+                }
             }
         }
 
@@ -411,19 +579,21 @@ public class DocumentationContractTests
     [Fact]
     public void MutexGroups_MatchArchitectureAndLabelsDocumentation()
     {
-        var codeGroups = new abaci_bot.Pipelines.LabelMutexEngine().MutexGroups;
+        var namedCodeGroups = new abaci_bot.Pipelines.LabelMutexEngine().NamedMutexGroups;
+        var codeGroups = namedCodeGroups.Select(g => g.Labels).ToList();
 
         var architectureText = File.ReadAllText(Path.Combine(RepoRoot, "docs", "architecture.md"));
         var archSection = Regex.Match(architectureText, @"### Mutex Groups(?<body>.*?)\n---", RegexOptions.Singleline);
         Assert.True(archSection.Success, "docs/architecture.md is missing '### Mutex Groups' section.");
 
-        var archGroups = Regex.Matches(archSection.Groups["body"].Value, @"^\d+\.\s+\*\*[^*]+\*\*:\s*(?<rest>.+)$", RegexOptions.Multiline)
+        var archGroups = Regex.Matches(archSection.Groups["body"].Value, @"^\d+\.\s+\*\*(?<name>[^*]+)\*\*:\s*(?<rest>.+)$", RegexOptions.Multiline)
             .Select(m =>
             {
                 var beforeNotes = m.Groups["rest"].Value.Split('(')[0];
-                return Regex.Matches(beforeNotes, "`([^`]+)`")
+                var labels = Regex.Matches(beforeNotes, "`([^`]+)`")
                     .Select(lbl => lbl.Groups[1].Value.Trim())
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                return (Name: m.Groups["name"].Value.Trim(), Labels: labels);
             })
             .ToList();
 
@@ -431,10 +601,13 @@ public class DocumentationContractTests
         for (int i = 0; i < codeGroups.Count; i++)
         {
             Assert.NotEmpty(codeGroups[i]);
-            Assert.NotEmpty(archGroups[i]);
+            Assert.NotEmpty(archGroups[i].Labels);
             Assert.True(
-                codeGroups[i].SetEquals(archGroups[i]),
-                $"docs/architecture.md mutex group #{i + 1} drifted: doc=[{string.Join(", ", archGroups[i])}], code=[{string.Join(", ", codeGroups[i])}]");
+                archGroups[i].Name.Contains(namedCodeGroups[i].Name, StringComparison.OrdinalIgnoreCase),
+                $"docs/architecture.md mutex group #{i + 1} heading '{archGroups[i].Name}' does not match code group name '{namedCodeGroups[i].Name}'.");
+            Assert.True(
+                codeGroups[i].SetEquals(archGroups[i].Labels),
+                $"docs/architecture.md mutex group #{i + 1} drifted: doc=[{string.Join(", ", archGroups[i].Labels)}], code=[{string.Join(", ", codeGroups[i])}]");
         }
 
         var labelsText = File.ReadAllText(Path.Combine(RepoRoot, "docs", "labels.md"));

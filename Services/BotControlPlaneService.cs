@@ -115,9 +115,10 @@ public sealed class BotControlPlaneService : IBotControlPlaneService
         _logger?.LogInformation("Package '{Package}' ignored in {Owner}/{Repo} by {Sender} (Reason: {Reason})",
             pkg, context.Owner, context.Repo, senderLogin, reason ?? "none");
 
+        var safeReason = GovernanceCommentFormatter.NeutralizeHtmlComments(reason);
         var msg = isZh
-            ? $"@{senderLogin} 已将软件包 `{pkg}` 加入自动更新忽略列表{(string.IsNullOrWhiteSpace(reason) ? "" : $"（原因：{reason}）")}。如需恢复请回复 `@{botLogin} unignore {pkg}`。"
-            : $"@{senderLogin} Package `{pkg}` is now ignored for automated updates{(string.IsNullOrWhiteSpace(reason) ? "" : $" (reason: {reason})")}. Reply with `@{botLogin} unignore {pkg}` to resume.";
+            ? $"@{senderLogin} 已将软件包 `{pkg}` 加入自动更新忽略列表{(string.IsNullOrWhiteSpace(reason) ? "" : $"（原因：{safeReason}）")}。如需恢复请回复 `@{botLogin} unignore {pkg}`。"
+            : $"@{senderLogin} Package `{pkg}` is now ignored for automated updates{(string.IsNullOrWhiteSpace(reason) ? "" : $" (reason: {safeReason})")}. Reply with `@{botLogin} unignore {pkg}` to resume.";
 
         await TryPostReplyAsync(context, msg, ephemeral: false, cancellationToken);
     }
@@ -270,10 +271,10 @@ public sealed class BotControlPlaneService : IBotControlPlaneService
         {
             report.AppendLine(CultureInfo.InvariantCulture, $"@{senderLogin} 软件包 `{pkg}` 自动更新状态：");
             report.AppendLine(ignoredEntry != null
-                ? FormattableString.Invariant($"- **运行时忽略**：是（由 @{ignoredEntry.IgnoredBy} 于 {ignoredEntry.IgnoredAt:u} 设置{(ignoredEntry.Reason != null ? $"，原因：{ignoredEntry.Reason}" : "")}）")
+                ? FormattableString.Invariant($"- **运行时忽略**：是（由 @{ignoredEntry.IgnoredBy} 于 {ignoredEntry.IgnoredAt:u} 设置{(ignoredEntry.Reason != null ? $"，原因：{GovernanceCommentFormatter.NeutralizeHtmlComments(ignoredEntry.Reason)}" : "")}）")
                 : "- **运行时忽略**：否");
             report.AppendLine(specNoAutoReason != null
-                ? $"- **SPEC `#!NoAutoUpdate`**：是（{specNoAutoReason}）"
+                ? $"- **SPEC `#!NoAutoUpdate`**：是（{GovernanceCommentFormatter.NeutralizeHtmlComments(specNoAutoReason)}）"
                 : "- **SPEC `#!NoAutoUpdate`**：否");
             report.Append(hasCiFailure
                 ? FormattableString.Invariant($"- **失败冷却**：连续失败 {activeConsecutiveFailures} 次{(hasActiveCooldown ? $"，冷却至 {failureEntry!.CooldownUntil!.Value:u}" : "")}")
@@ -298,10 +299,10 @@ public sealed class BotControlPlaneService : IBotControlPlaneService
         {
             report.AppendLine(CultureInfo.InvariantCulture, $"@{senderLogin} Auto-update status for `{pkg}`:");
             report.AppendLine(ignoredEntry != null
-                ? FormattableString.Invariant($"- **Runtime ignore**: Yes (set by @{ignoredEntry.IgnoredBy} at {ignoredEntry.IgnoredAt:u}{(ignoredEntry.Reason != null ? $", reason: {ignoredEntry.Reason}" : "")})")
+                ? FormattableString.Invariant($"- **Runtime ignore**: Yes (set by @{ignoredEntry.IgnoredBy} at {ignoredEntry.IgnoredAt:u}{(ignoredEntry.Reason != null ? $", reason: {GovernanceCommentFormatter.NeutralizeHtmlComments(ignoredEntry.Reason)}" : "")})")
                 : "- **Runtime ignore**: No");
             report.AppendLine(specNoAutoReason != null
-                ? $"- **SPEC `#!NoAutoUpdate`**: Yes ({specNoAutoReason})"
+                ? $"- **SPEC `#!NoAutoUpdate`**: Yes ({GovernanceCommentFormatter.NeutralizeHtmlComments(specNoAutoReason)})"
                 : "- **SPEC `#!NoAutoUpdate`**: No");
             report.Append(hasCiFailure
                 ? FormattableString.Invariant($"- **Failure cooldown**: {activeConsecutiveFailures} consecutive failure(s){(hasActiveCooldown ? $", cooldown until {failureEntry!.CooldownUntil!.Value:u}" : "")}")

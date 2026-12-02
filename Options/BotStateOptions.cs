@@ -18,13 +18,13 @@ public class BotStateOptions
     [ConfigField(
         Description = "Absolute local directory path for persisting bot-state.json and default lookout-first-seen.json (relative paths fail startup validation).",
         Format = "absolute local directory path",
-        EmptyBehavior = "resolves LocalApplicationData -> XDG_DATA_HOME -> $HOME/.local/share/abaci-bot -> temp directory (with warning).")]
+        EmptyBehavior = "resolves LocalApplicationData/abaci-bot -> $XDG_DATA_HOME/abaci-bot -> $HOME/.local/share/abaci-bot (skipped when HOME=\"/\") -> <temp>/abaci-bot-state (with warning).")]
     public string StateDirectory { get; set; } = string.Empty;
 
     [ConfigField(
         Description = "Retention period for user language preferences before inactive entries are pruned.",
         Unit = "days",
-        Range = ">= 1")]
+        Range = "1..3650")]
     public int LocaleRetentionDays { get; set; } = 180;
 
     [ConfigField(
@@ -43,7 +43,7 @@ public class BotStateOptions
 
     [ConfigField(
         Description = "Per-repository default locales applied when a user has no personal preference.",
-        EmptyBehavior = "repositories fall back to DefaultLocale when a user has no personal preference.",
+        EmptyBehavior = "repositories fall back to DefaultLocale.",
         Example = "{\"openRuyi-Project/openRuyi\": \"zh\"}",
         MapKeyFormat = "\"owner/repo\"",
         MapValueFormat = "\"en\", \"zh\", or \"en-*\" / \"zh-*\" locale tag")]

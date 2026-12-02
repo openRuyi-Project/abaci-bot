@@ -41,8 +41,8 @@ be replaced with the four facts above.
 ```jsonc
 // Defaults source: Options/StaleLifecycleOptions.cs
 "StaleLifecycle": {
-  // Unit: days. Range: > 0. Default: 30.
-  // Only evaluated when Enabled=true and DryRun=false.
+  // Unit: days. Range: 1..3650. Default: 30.
+  // Evaluated in both dry-run candidate previews and live sweeps when Enabled=true.
   "StaleDays": 30,
 
   // Default: true.

@@ -2013,6 +2013,209 @@ public class PipelineAndModulesTests
     }
 
     [Fact]
+    public async Task WorkflowStateModule_UnlabeledBlocked_WhenReadyForReviewAlreadyPresent_DoesNotOverwriteWithInReview()
+    {
+        var gitHub = Substitute.For<IGitHubService>();
+        var module = new WorkflowStateModule();
+
+        var prEvent = CreatePullRequestEvent();
+        var unlabeledEvent = (WebhookPullRequestUnlabeledEvent)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(WebhookPullRequestUnlabeledEvent));
+        typeof(WebhookPullRequestEvent).GetProperty(nameof(WebhookPullRequestEvent.Repository))?.SetValue(unlabeledEvent, prEvent.Repository);
+        typeof(WebhookPullRequestEvent).GetProperty(nameof(WebhookPullRequestEvent.PullRequest))?.SetValue(unlabeledEvent, prEvent.PullRequest);
+
+        var blockedLabel = (WebhookLabel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(WebhookLabel));
+        typeof(WebhookLabel).GetProperty(nameof(WebhookLabel.Name))?.SetValue(blockedLabel, GitHubLabels.WorkflowBlocked);
+        typeof(WebhookPullRequestUnlabeledEvent).GetProperty(nameof(WebhookPullRequestUnlabeledEvent.Label))?.SetValue(unlabeledEvent, blockedLabel);
+
+        var context = new PullRequestContext(
+            gitHubService: gitHub,
+            teamName: "captains",
+            headers: null,
+            eventType: PullRequestEventType.PullRequest,
+            owner: "owner",
+            repo: "repo",
+            prNumber: 100,
+            headSha: "sha",
+            baseBranch: "main",
+            isDraft: false,
+            isMerged: false,
+            title: "Unblocked PR",
+            body: null,
+            senderLogin: "abaci-bot[bot]",
+            authorLogin: "author",
+            action: "unlabeled",
+            existingLabels: new[] { GitHubLabels.WorkflowReadyForReview },
+            prAction: WebhookPullRequestAction.Unlabeled,
+            prEvent: unlabeledEvent);
+
+        await module.ProcessAsync(context, CancellationToken.None);
+
+        Assert.DoesNotContain(GitHubLabels.WorkflowInReview, context.LabelsToAdd);
+        Assert.DoesNotContain(GitHubLabels.WorkflowInDev, context.LabelsToAdd);
+    }
+
+    [Fact]
+    public void WorkflowStateModule_ShouldProcess_PullRequestEdited_ReturnsTrue()
+    {
+        var gitHub = Substitute.For<IGitHubService>();
+        var module = new WorkflowStateModule();
+        var context = new PullRequestContext(
+            gitHubService: gitHub,
+            teamName: "captains",
+            headers: null,
+            eventType: PullRequestEventType.PullRequest,
+            owner: "owner",
+            repo: "repo",
+            prNumber: 101,
+            headSha: "sha",
+            baseBranch: "main",
+            isDraft: false,
+            isMerged: false,
+            title: "WIP: feat",
+            body: null,
+            senderLogin: "author",
+            authorLogin: "author",
+            action: "edited",
+            existingLabels: new[] { GitHubLabels.WorkflowReadyForReview },
+            prAction: WebhookPullRequestAction.Edited,
+            prEvent: CreatePullRequestEvent());
+
+        Assert.True(module.ShouldProcess(context));
+    }
+
+    [Fact]
+    public async Task WorkflowStateModule_PullRequestEdited_AddingWipPrefix_TransitionsToInDev()
+    {
+        var gitHub = Substitute.For<IGitHubService>();
+        var module = new WorkflowStateModule();
+        var context = new PullRequestContext(
+            gitHubService: gitHub,
+            teamName: "captains",
+            headers: null,
+            eventType: PullRequestEventType.PullRequest,
+            owner: "owner",
+            repo: "repo",
+            prNumber: 102,
+            headSha: "sha",
+            baseBranch: "main",
+            isDraft: false,
+            isMerged: false,
+            title: "WIP: add feature",
+            previousTitle: "add feature",
+            body: null,
+            senderLogin: "author",
+            authorLogin: "author",
+            action: "edited",
+            existingLabels: new[] { GitHubLabels.WorkflowReadyForReview },
+            prAction: WebhookPullRequestAction.Edited,
+            prEvent: CreatePullRequestEvent());
+
+        await module.ProcessAsync(context, CancellationToken.None);
+
+        Assert.Contains(GitHubLabels.WorkflowInDev, context.LabelsToAdd);
+        Assert.Contains(GitHubLabels.WorkflowReadyForReview, context.LabelsToRemove);
+    }
+
+    [Fact]
+    public async Task WorkflowStateModule_PullRequestEdited_RemovingWipPrefix_TransitionsToReadyForReview()
+    {
+        var gitHub = Substitute.For<IGitHubService>();
+        var module = new WorkflowStateModule();
+        var context = new PullRequestContext(
+            gitHubService: gitHub,
+            teamName: "captains",
+            headers: null,
+            eventType: PullRequestEventType.PullRequest,
+            owner: "owner",
+            repo: "repo",
+            prNumber: 103,
+            headSha: "sha",
+            baseBranch: "main",
+            isDraft: false,
+            isMerged: false,
+            title: "add feature",
+            previousTitle: "WIP: add feature",
+            body: null,
+            senderLogin: "author",
+            authorLogin: "author",
+            action: "edited",
+            existingLabels: new[] { GitHubLabels.WorkflowInDev },
+            prAction: WebhookPullRequestAction.Edited,
+            prEvent: CreatePullRequestEvent());
+
+        await module.ProcessAsync(context, CancellationToken.None);
+
+        Assert.Contains(GitHubLabels.WorkflowReadyForReview, context.LabelsToAdd);
+        Assert.Contains(GitHubLabels.WorkflowInDev, context.LabelsToRemove);
+    }
+
+    [Fact]
+    public async Task WorkflowStateModule_PullRequestEdited_BodyOnlyOnWipInReviewPr_DoesNotMutateLabels()
+    {
+        var gitHub = Substitute.For<IGitHubService>();
+        var module = new WorkflowStateModule();
+        var context = new PullRequestContext(
+            gitHubService: gitHub,
+            teamName: "captains",
+            headers: null,
+            eventType: PullRequestEventType.PullRequest,
+            owner: "owner",
+            repo: "repo",
+            prNumber: 104,
+            headSha: "sha",
+            baseBranch: "main",
+            isDraft: false,
+            isMerged: false,
+            title: "WIP: add feature",
+            previousTitle: null,
+            body: "Updated body only",
+            senderLogin: "author",
+            authorLogin: "author",
+            action: "edited",
+            existingLabels: new[] { GitHubLabels.WorkflowInReview },
+            prAction: WebhookPullRequestAction.Edited,
+            prEvent: CreatePullRequestEvent());
+
+        await module.ProcessAsync(context, CancellationToken.None);
+
+        Assert.Empty(context.LabelsToAdd);
+        Assert.Empty(context.LabelsToRemove);
+    }
+
+    [Fact]
+    public async Task WorkflowStateModule_PullRequestEdited_RemovingWipOnInReviewPr_PreservesInReview()
+    {
+        var gitHub = Substitute.For<IGitHubService>();
+        var module = new WorkflowStateModule();
+        var context = new PullRequestContext(
+            gitHubService: gitHub,
+            teamName: "captains",
+            headers: null,
+            eventType: PullRequestEventType.PullRequest,
+            owner: "owner",
+            repo: "repo",
+            prNumber: 105,
+            headSha: "sha",
+            baseBranch: "main",
+            isDraft: false,
+            isMerged: false,
+            title: "add feature",
+            previousTitle: "WIP: add feature",
+            body: null,
+            senderLogin: "author",
+            authorLogin: "author",
+            action: "edited",
+            existingLabels: new[] { GitHubLabels.WorkflowInReview },
+            prAction: WebhookPullRequestAction.Edited,
+            prEvent: CreatePullRequestEvent());
+
+        await module.ProcessAsync(context, CancellationToken.None);
+
+        Assert.DoesNotContain(GitHubLabels.WorkflowReadyForReview, context.LabelsToAdd);
+        Assert.DoesNotContain(GitHubLabels.WorkflowInReview, context.LabelsToRemove);
+    }
+
+    [Fact]
     public async Task WorkflowStateModule_ClosedPr_DoesNotMoveToInReview_OnCaptainCommentOrReview()
     {
         var gitHub = Substitute.For<IGitHubService>();

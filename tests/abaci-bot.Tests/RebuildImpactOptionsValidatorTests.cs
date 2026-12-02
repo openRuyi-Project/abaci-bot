@@ -14,6 +14,24 @@ public class RebuildImpactOptionsValidatorTests
         Assert.True(result.Succeeded);
     }
 
+    [Theory]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    [InlineData(1e300)]
+    [InlineData(8761)]
+    public void Validate_NonFiniteOrExcessiveRefreshIntervalHours_Fails(double intervalHours)
+    {
+        var result = _validator.Validate(null, new RebuildImpactOptions
+        {
+            RefreshIntervalHours = intervalHours
+        });
+
+        Assert.False(result.Succeeded);
+        Assert.NotNull(result.Failures);
+        Assert.Contains(result.Failures, f => f.Contains(nameof(RebuildImpactOptions.RefreshIntervalHours), StringComparison.Ordinal));
+    }
+
     [Fact]
     public void Validate_NullOrEmptyDocumentationLinks_ReturnsSuccess()
     {

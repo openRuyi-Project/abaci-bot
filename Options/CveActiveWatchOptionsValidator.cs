@@ -12,9 +12,9 @@ public class CveActiveWatchOptionsValidator : IValidateOptions<CveActiveWatchOpt
     {
         var failures = new List<string>();
 
-        if (options.CheckIntervalHours <= 0)
+        if (options.CheckIntervalHours <= 0 || options.CheckIntervalHours > 8760)
         {
-            failures.Add($"{nameof(options.CheckIntervalHours)} must be positive (got {options.CheckIntervalHours}).");
+            failures.Add($"{nameof(options.CheckIntervalHours)} must be between 1 and 8760 (got {options.CheckIntervalHours}).");
         }
 
         if (options.OsvBatchSize <= 0 || options.OsvBatchSize > 1000)
@@ -42,12 +42,12 @@ public class CveActiveWatchOptionsValidator : IValidateOptions<CveActiveWatchOpt
             failures.Add($"{nameof(options.MaxConcurrentOsvRequests)} must be positive (got {options.MaxConcurrentOsvRequests}).");
         }
 
-        if (options.CacheExpirationHours <= 0)
+        if (options.CacheExpirationHours <= 0 || options.CacheExpirationHours > 8760)
         {
-            failures.Add($"{nameof(options.CacheExpirationHours)} must be positive (got {options.CacheExpirationHours}).");
+            failures.Add($"{nameof(options.CacheExpirationHours)} must be between 1 and 8760 (got {options.CacheExpirationHours}).");
         }
 
-        if (string.IsNullOrWhiteSpace(options.TargetRepository) || options.TargetRepository.Split('/').Length != 2)
+        if (!PackageUpdateOptionsValidator.IsValidOwnerRepo(options.TargetRepository))
         {
             failures.Add($"{nameof(options.TargetRepository)} must be in 'owner/repo' format (got '{options.TargetRepository}').");
         }

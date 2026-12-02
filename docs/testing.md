@@ -29,7 +29,8 @@ The test suite simulates GitHub webhook events across various scenarios:
 | `pull_request_review` | `submitted` | Team Captain reviews advance PR from `Ready For Review` to `In Review`, removing `Status: New`. |
 | `issue_comment` | `created` | First human non-author comment removes `Status: New`. |
 | `workflow_run` | `completed` | Downloading RPM artifacts, executing Libabigail `abipkgdiff`, and applying `Impact: ABI`, `Impact: Breaking Change`, or `Status: ABI Unverified`. |
-| `pull_request` | `edited` | Updating rebuild impact / WIP TIP reminders on title or body edits. |
+| `pull_request` | `edited` | Re-evaluating `Workflow:*` labels on title changes (`WIP:` added/removed) and updating rebuild impact / WIP TIP reminders on title or body edits. |
+| `pull_request` | `labeled` / `unlabeled` | Clearing active `Workflow:*` labels when `Workflow: Blocked` is added, and restoring `Workflow: In Dev` / `Workflow: In Review` when `Workflow: Blocked` is removed without an active workflow label already present. |
 | Any webhook (`X-GitHub-Delivery`) | Redelivery / Retry | In-memory bounded TTL deduplication (`10` min / `4096` cap) and file-backed durable inbox persistence (`FileWebhookInboxStore`, `Capacity + MaxConcurrency` entry headroom / `64 MiB` / `MaxReplayAgeHours=72` cap) skipping duplicate delivery IDs, rolling back deduplication claims and recording runtime health on persistence storage failures (`IOException` / `UnauthorizedAccessException`) so immediate redeliveries succeed, draining persisted-but-contended deliveries in-process (`IWebhookDeferredReplaySink`), reserving live headroom during startup replay (`WebhookInboxReplayService`), HTTP `503` overload rejection when inbox capacity is saturated or `/health` detects degraded worker pools, non-retriable `4xx`/invalid-state refresh aborts without retrying, and strict dual-mode comment ownership (`BotCommitOwnership.IsOwnBotComment`: App requires `AccountType.Bot` + `<slug>[bot]` and rejects bare `<slug>` users; `BotPat` requires `Type != AccountType.Bot` + exact PAT login; unresolved identity fails closed) with event/section-scoped consolidated review markers (`sha:<headSha>:<eventKey>:<sectionHash>` / `hash:<sectionHash>:<eventKey>`) preserving multi-section posts on the same SHA plus `<!-- abaci-bot:rebuild-gate -->` preservation and `(owner/repo#pr, headSha)` carryover (`3` hours TTL) across rate-limit retries up to `65` minutes. |
 
 ---
@@ -84,3 +85,19 @@ When deploying to a testing or staging repository:
 1. Provision required labels using `docs/labels.md`.
 2. Configure webhook delivery in GitHub repository settings pointing to your testing endpoint (`https://<your-endpoint>/`).
 3. Open a test PR modifying a `.spec` file to verify automated labeling and comment posting.
+
+---
+
+## 6. Documentation Contract & Structural Gates
+
+`ModuleDocumentationContractTests`, `DocumentationContractTests`, `DemoConfigurationOptionsTests`, and `LabelDocumentationTests` enforce code-owned documentation contracts on every `dotnet test` run:
+
+1. **Generated region parity (`DocsGenerated_MatchesRepository`)**: All `<!-- docs:begin ... -->` / `<!-- docs:end ... -->` blocks in `README.md`, `docs/modules/*.md`, `docs/advanced/*.md`, and `docs/internals/*.md` must match `ModuleDocsGenerator` (rejected when `CI=true`). Regenerate locally with:
+
+```bash
+UPDATE_DOCS=1 dotnet test --filter DocsGenerated_MatchesRepository
+```
+
+2. **User-page code contracts (`UserModulePages_SatisfyCodeContracts`)**: Every `docs/modules/<slug>.md` must include non-empty `at-a-glance`, `configuration-basic` (when `OptionsSection` is set), and `labels` (when labels exist) regions and link to `../internals/<slug>.md`.
+3. **Config JSON & key validation (`UserModulePages_ConfigBlocksAndKeyReferences_MatchConfigSchemaCatalog`)**: Every ```` ```json ```` block across `docs/modules/`, `docs/advanced/`, and `docs/internals/` and every `Section:Key` backtick reference on user pages must match `ConfigSchemaCatalog` types, ranges, allowed values, and absolute-path rules.
+4. **Metadata, bidirectional triggers, labels, demo, and link gates**: Every `IPullRequestModule` and user-facing `IHostedService` must have `[ModuleDoc]`, triggers must match `ShouldProcess` and `ConfigSchemaCatalog` schedule interval options, `EveryOptionProperty_IsMentionedInItsDocumentation` and `RequiredOperationalFacts_ArePresentInDocumentation` enforce option/fact coverage, `ModulePrioritiesAndRegistrations_MatchArchitectureTable`, `BackgroundServices_AreDocumentedInArchitecture`, and `MutexGroups_MatchArchitectureAndLabelsDocumentation` check `docs/architecture.md` and `docs/labels.md` mutex groups, `LabelDocumentationTests` checks `docs/labels.md` provisioning parity, `DemoConfigurationOptionsTests` validates `appsettings.demo.jsonc` golden parity and `ValidatorSource` alignment, and all relative Markdown links must resolve.

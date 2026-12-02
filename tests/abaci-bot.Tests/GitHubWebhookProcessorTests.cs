@@ -4482,6 +4482,67 @@ public class GitHubWebhookProcessorTests
         }
     }
 
+    [Theory]
+    [InlineData("not-json-at-all")]
+    [InlineData("{\"action\":\"closed\",\"issue\":{\"number\":1}}")]
+    public async Task DeserializeAndProcessWebhookAsync_IssuesEvent_IgnoredCleanlyWithoutError(string rawBody)
+    {
+        var github = new FakeGitHubService();
+        var config = new ConfigurationBuilder().Build();
+        var runtimeHealth = new RuntimeHealthState();
+        var processor = new GitHubWebhookProcessor(
+            github,
+            config,
+            GitHubWebhookProcessor.CreateDefaultPipeline(github),
+            new abaci_bot.Pipelines.PullRequestLockManager(),
+            new abaci_bot.Pipelines.LabelMutexEngine(),
+            runtimeHealth: runtimeHealth);
+
+        var headers = new WebhookHeaders
+        {
+            Event = "issues",
+            Delivery = "deliv-issues-" + Guid.NewGuid().ToString("N")
+        };
+
+        var webhookEvent = processor.DeserializeWebhookEvent(headers, rawBody);
+        await processor.ProcessWebhookAsync(headers, webhookEvent, CancellationToken.None);
+
+        Assert.NotNull(webhookEvent);
+        Assert.Null(runtimeHealth.GetLastError().LastError);
+        Assert.Empty(github.LabelOperations);
+    }
+
+    [Fact]
+    public async Task ReplayPersistedDeliveryAsync_IssuesEvent_MarksInboxDeliveryCompleted()
+    {
+        var github = new FakeGitHubService();
+        var config = new ConfigurationBuilder().Build();
+        var inboxStore = Substitute.For<IWebhookInboxStore>();
+        var processor = new GitHubWebhookProcessor(
+            github,
+            config,
+            GitHubWebhookProcessor.CreateDefaultPipeline(github),
+            new abaci_bot.Pipelines.PullRequestLockManager(),
+            new abaci_bot.Pipelines.LabelMutexEngine(),
+            inboxStore: inboxStore);
+
+        var deliveryId = "replay-issues-" + Guid.NewGuid().ToString("N");
+        var delivery = new PersistedWebhookDelivery(
+            deliveryId,
+            "issues",
+            "issues.closed",
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            "{\"action\":\"closed\",\"issue\":{\"number\":1}}",
+            DateTimeOffset.UtcNow,
+            1,
+            DateTimeOffset.UtcNow);
+
+        await processor.ReplayPersistedDeliveryAsync(delivery, CancellationToken.None);
+
+        inboxStore.Received(1).MarkCompleted(deliveryId);
+        Assert.Empty(github.LabelOperations);
+    }
+
     private sealed class TestFakeTimeProvider : TimeProvider
     {
         private DateTimeOffset _utcNow;
