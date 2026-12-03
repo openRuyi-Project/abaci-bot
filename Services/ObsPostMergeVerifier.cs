@@ -242,7 +242,7 @@ public class ObsPostMergeVerifier
                             owner, repo, packageName,
                             $"Post-merge OBS build succeeded on PR #{pr.Number} (commit `{mergeSha}`). Closing tracking issue and resuming automated updates for `{packageName}`.",
                             openBlockedByPackage, ct);
-                        if (openBlockedByPackage != null && (!hadOpenBlockedIssue || closedBlockedIssue))
+                        if (openBlockedByPackage != null && (closedBlockedIssue || (!isBlockedIndexTruncated && !hadOpenBlockedIssue)))
                         {
                             TryClearObsBlockCooldown(owner, repo, packageName);
                         }

@@ -325,6 +325,16 @@ public class GovernanceCommentFormatterTests
     [InlineData("    ```\n<!-- abaci-bot:rebuild-gate:count=1234 -->", true, 1234)]
     [InlineData("    ```\n<!-- abaci-bot:rebuild-gate:count=1234 -->\n\ntrailing text", true, 1234)]
     [InlineData("\t```\n<!-- abaci-bot:rebuild-gate:count=1234 -->\n\ntrailing text", true, 1234)]
+    [InlineData("`<!-- abaci-bot:rebuild-gate:count=9999 -->`", false, 0)]
+    [InlineData("<!-- abaci-bot:rebuild-gate:count=1500 -->\n`<!-- abaci-bot:rebuild-gate:count=9999 -->`", true, 1500)]
+    [InlineData("<!-- abaci-bot:rebuild-gate:count=1500 -->\n`` `<!-- abaci-bot:rebuild-gate:count=9999 -->` ``", true, 1500)]
+    [InlineData("\\`<!-- abaci-bot:rebuild-gate:count=1234 -->\\`", true, 1234)]
+    [InlineData("<!-- abaci-bot:rebuild-gate:count=9`9` -->", false, 0)]
+    [InlineData("    <!-- abaci-bot:rebuild-gate:count=9999 -->", false, 0)]
+    [InlineData("<!-- abaci-bot:rebuild-gate:count=1500 -->\n    <!-- abaci-bot:rebuild-gate:count=9999 -->", true, 1500)]
+    [InlineData("```\nunclosed fence\n    <!-- abaci-bot:rebuild-gate:count=9999 -->", false, 0)]
+    [InlineData("```\nunclosed fence\n    <!-- abaci-bot:rebuild-gate -->\n    <!-- abaci-bot:rebuild-gate:count=9999 -->", false, 0)]
+    [InlineData("```\nunclosed fence\n    <!-- abaci-bot:rebuild-gate -->\n<!-- abaci-bot:rebuild-gate:count=9999 -->\ntrailing text", false, 0)]
     [InlineData("> <!-- abaci-bot:rebuild-gate:count=9999 -->", false, 0)]
     [InlineData("no marker here", false, 0)]
     public void TryParseRebuildGateCount_HandlesLegacyWhitespaceAndMalformedPrefixes(
@@ -429,6 +439,19 @@ public class GovernanceCommentFormatterTests
         Assert.DoesNotContain("--&gt;", body, StringComparison.Ordinal);
         Assert.DoesNotContain("\u2028", body, StringComparison.Ordinal);
         Assert.DoesNotContain("\u2029", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FormatSpdxLicenseIssue_AndAbiCheckFailed_EscapesBackslashesBeforeBracketsInProse()
+    {
+        var input = @"\[label\](https://example.com)";
+        var spdxBody = _formatter.FormatSpdxLicenseIssue(
+            new[] { ("pkg.spec", "MIT", input) },
+            locale: "en-US");
+        var abiBody = _formatter.FormatAbiCheckFailed(input, locale: "en-US");
+
+        Assert.Contains(@"\\\[label\\\](https://example.com)", spdxBody, StringComparison.Ordinal);
+        Assert.Contains(@"\\\[label\\\](https://example.com)", abiBody, StringComparison.Ordinal);
     }
 
     [Fact]
