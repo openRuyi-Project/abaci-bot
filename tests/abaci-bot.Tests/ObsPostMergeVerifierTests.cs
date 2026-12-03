@@ -1578,6 +1578,66 @@ public class ObsPostMergeVerifierTests
     }
 
     [Fact]
+    public async Task VerifyMergedPullRequestsAsync_OpenBlockedIndexTruncatedWithoutPackage_DoesNotClearCooldown()
+    {
+        var gitHubMock = Substitute.For<IGitHubService>();
+        var obsServiceMock = Substitute.For<IObsBuildService>();
+        var pagedSearchMock = Substitute.For<IPagedIssueSearchGateway>();
+        var freshnessMock = Substitute.For<IObsBuildFreshnessGateway>();
+        var stateStoreMock = Substitute.For<IBotStateStore>();
+
+        var options = Microsoft.Extensions.Options.Options.Create(new PackageUpdateOptions
+        {
+            TargetRepository = "owner/repo",
+            DryRun = false,
+            BotLogin = "aqua-rium",
+            BranchPrefix = "autoupdate/",
+            Obs = new ObsOptions { Project = "openruyi", TargetRepository = "riscv64", TargetArch = "riscv64", RequireObsSuccessAfterMerge = true }
+        });
+
+        var repoObj = (Repository)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Repository));
+        typeof(Repository).GetProperty(nameof(Repository.FullName))?.SetValue(repoObj, "owner/repo");
+        var head = (GitReference)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GitReference));
+        typeof(GitReference).GetProperty(nameof(GitReference.Ref))?.SetValue(head, "autoupdate/pkg-cooldown");
+        typeof(GitReference).GetProperty(nameof(GitReference.Sha))?.SetValue(head, "h110");
+        typeof(GitReference).GetProperty(nameof(GitReference.Repository))?.SetValue(head, repoObj);
+        var pr = (PullRequest)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(PullRequest));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Number))?.SetValue(pr, 110);
+        typeof(PullRequest).GetProperty(nameof(PullRequest.User))?.SetValue(pr, CreateBotUser());
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Title))?.SetValue(pr, "SPECS: bump pkg-cooldown 1.0 -> 2.0");
+        typeof(PullRequest).GetProperty(nameof(PullRequest.MergeCommitSha))?.SetValue(pr, "aaaa1111bbbb2222");
+        typeof(PullRequest).GetProperty(nameof(PullRequest.MergedAt))?.SetValue(pr, DateTimeOffset.UtcNow.AddDays(-1));
+        typeof(PullRequest).GetProperty(nameof(PullRequest.Head))?.SetValue(pr, head);
+
+        gitHubMock.SearchMergedPullRequestsAsync("owner", "repo", Arg.Any<string>(), Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>())
+            .Returns(new[] { pr });
+        gitHubMock.GetRefShaAsync("owner", "repo", "autoupdate/pkg-cooldown", Arg.Any<CancellationToken>()).Returns("h110");
+        gitHubMock.GetBranchLatestCommitAsync("owner", "repo", "autoupdate/pkg-cooldown", Arg.Any<CancellationToken>())
+            .Returns(new BranchCommitInfo("h110", "bump", "aqua-rium", "bot@example.com", "web-flow", "noreply@github.com"));
+        gitHubMock.GetIssueCommentsAsync("owner", "repo", 110, Arg.Any<CancellationToken>()).Returns(Array.Empty<IssueComment>());
+
+        obsServiceMock.GetPackageServiceRevisionAsync("openruyi", "pkg-cooldown", Arg.Any<CancellationToken>()).Returns("aaaa1111bbbb2222");
+        obsServiceMock.GetPackageBuildResultAsync("openruyi", "pkg-cooldown", "riscv64", "riscv64", Arg.Any<CancellationToken>())
+            .Returns(new ObsPackageBuildResult("openruyi", "pkg-cooldown", "riscv64", "riscv64", ObsStatusCode.Succeeded, "succeeded"));
+        freshnessMock.GetPackageBuildFreshnessAsync("openruyi", "pkg-cooldown", "riscv64", "riscv64", Arg.Any<CancellationToken>())
+            .Returns(new ObsPackageBuildFreshness(true, "src-1", "src-1", DateTimeOffset.UtcNow, ObsStatusCode.Succeeded));
+
+        pagedSearchMock.SearchOpenIssuesByLabelAsync("owner", "repo", GitHubLabels.AutoUpdateBlocked, Arg.Any<CancellationToken>())
+            .Returns(new GitHubSearchPageResult<Issue>(Array.Empty<Issue>(), TotalCount: 1500, IsTruncated: true));
+
+        var verifier = new ObsPostMergeVerifier(
+            gitHubMock, obsServiceMock, options,
+            pagedIssueSearch: pagedSearchMock,
+            freshnessGateway: freshnessMock,
+            stateStore: stateStoreMock);
+
+        await verifier.VerifyMergedPullRequestsAsync("owner/repo");
+
+        await pagedSearchMock.Received(1).SearchOpenIssuesByLabelAsync("owner", "repo", GitHubLabels.AutoUpdateBlocked, Arg.Any<CancellationToken>());
+        stateStoreMock.DidNotReceive().ClearObsBlockCooldown("owner", "repo", "pkg-cooldown");
+    }
+
+    [Fact]
     public async Task VerifyMergedPullRequestsAsync_EmptyOwnBotLogins_FailsClosedForAuthoredPr()
     {
         var gitHubMock = Substitute.For<IGitHubService>();

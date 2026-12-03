@@ -68,12 +68,13 @@ public partial class GovernanceCommentFormatter : IGovernanceCommentFormatter
                 continue;
             }
 
-            if (trimmed.StartsWith('>'))
+            if (leadingIndent >= 4 || trimmed.StartsWith('>'))
             {
                 continue;
             }
 
-            var matches = RebuildGateCountMarkerRegex().Matches(rawLine);
+            var scannableLine = StripInlineCodeSpans(rawLine);
+            var matches = RebuildGateCountMarkerRegex().Matches(scannableLine);
             for (var i = matches.Count - 1; i >= 0; i--)
             {
                 if (int.TryParse(matches[i].Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed))
@@ -89,6 +90,11 @@ public partial class GovernanceCommentFormatter : IGovernanceCommentFormatter
         {
             for (var i = lines.Length - 1; i >= 0; i--)
             {
+                if (CountLeadingIndentColumns(lines[i]) > 3)
+                {
+                    continue;
+                }
+
                 var candidateTrimmed = lines[i].Trim();
                 if (candidateTrimmed.StartsWith("<!--", StringComparison.Ordinal) &&
                     candidateTrimmed.EndsWith("-->", StringComparison.Ordinal))
@@ -103,6 +109,7 @@ public partial class GovernanceCommentFormatter : IGovernanceCommentFormatter
                         }
 
                         if (prevIndex >= 0 &&
+                            CountLeadingIndentColumns(lines[prevIndex]) <= 3 &&
                             string.Equals(lines[prevIndex].Trim(), RebuildGateCommentMarker, StringComparison.Ordinal) &&
                             int.TryParse(candidateMatch.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedPair))
                         {
@@ -122,6 +129,11 @@ public partial class GovernanceCommentFormatter : IGovernanceCommentFormatter
                     if (tailTrimmed.Length == 0)
                     {
                         continue;
+                    }
+
+                    if (CountLeadingIndentColumns(lines[i]) > 3)
+                    {
+                        break;
                     }
 
                     if (tailTrimmed.StartsWith("<!--", StringComparison.Ordinal) &&
@@ -145,6 +157,82 @@ public partial class GovernanceCommentFormatter : IGovernanceCommentFormatter
         }
 
         return found;
+    }
+
+    private static string StripInlineCodeSpans(string line)
+    {
+        if (!line.Contains('`', StringComparison.Ordinal))
+        {
+            return line;
+        }
+
+        var sb = new StringBuilder(line.Length);
+        var i = 0;
+        while (i < line.Length)
+        {
+            if (line[i] != '`' || IsEscapedByBackslash(line, i))
+            {
+                sb.Append(line[i]);
+                i++;
+                continue;
+            }
+
+            var runLen = 0;
+            while (i + runLen < line.Length && line[i + runLen] == '`')
+            {
+                runLen++;
+            }
+
+            var search = i + runLen;
+            var closingIndex = -1;
+            while (search < line.Length)
+            {
+                if (line[search] != '`')
+                {
+                    search++;
+                    continue;
+                }
+
+                var closeLen = 0;
+                while (search + closeLen < line.Length && line[search + closeLen] == '`')
+                {
+                    closeLen++;
+                }
+
+                if (closeLen == runLen)
+                {
+                    closingIndex = search + closeLen;
+                    break;
+                }
+
+                search += closeLen;
+            }
+
+            if (closingIndex >= 0)
+            {
+                // Replace matched code spans with a non-whitespace sentinel so split tokens cannot merge into a valid marker.
+                sb.Append('\u0001');
+                i = closingIndex;
+            }
+            else
+            {
+                sb.Append(line, i, runLen);
+                i += runLen;
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool IsEscapedByBackslash(string line, int index)
+    {
+        var backslashes = 0;
+        for (var j = index - 1; j >= 0 && line[j] == '\\'; j--)
+        {
+            backslashes++;
+        }
+
+        return (backslashes & 1) == 1;
     }
 
     private static int CountLeadingIndentColumns(string value)
@@ -199,6 +287,7 @@ public partial class GovernanceCommentFormatter : IGovernanceCommentFormatter
             .Replace("\u2029", " ", StringComparison.Ordinal)
             .Replace("<", "&lt;", StringComparison.Ordinal)
             .Replace(">", "&gt;", StringComparison.Ordinal)
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
             .Replace("[", "\\[", StringComparison.Ordinal)
             .Replace("]", "\\]", StringComparison.Ordinal);
     }
