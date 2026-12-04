@@ -12,13 +12,15 @@ services:
       # Mount your configuration file
       - ./appsettings.json:/app/appsettings.json:ro
       - ./state:/state
+    env_file:
+      # Optional .env file (chmod 600) for GitHubApp__* secrets
+      - path: .env
+        required: false
     environment:
-      # You can also use environment variables instead of appsettings.json
-      # These will override appsettings.json values
-      # - GitHubApp__AppId=123456
-      # - GitHubApp__InstallationId=78901234
-      # - GitHubApp__PrivateKey="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
-      # Note: For private keys, mounting via appsettings.json is recommended.
+      # Overrides in .env or environment take precedence over appsettings.json.
+      # Required when not set in appsettings.json:
+      #   GitHubApp__AppId, GitHubApp__InstallationId, GitHubApp__WebhookSecret,
+      #   GitHubApp__PrivateKey, GitHubApp__TeamName
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_HTTP_PORTS=3456
       - BotState__StateDirectory=/state

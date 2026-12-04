@@ -405,7 +405,7 @@ public class AbiDiffServiceTests
             var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => probe.StartAsync(CancellationToken.None));
             Assert.Contains("unavailable or lacks RPM support", ex.Message);
             Assert.Contains("Startup aborted", ex.Message);
-            Assert.Contains("https://github.com/openRuyi-Project/abaci-bot/blob/master/docs/internals/abi-compliance.md#5-abi-engine-tiers-and-operational-guidelines", ex.Message);
+            Assert.Contains("https://github.com/openRuyi-Project/abaci-bot/blob/master/docs/concepts/safety.md#abi-engine-tiers-and-fallback-gate", ex.Message);
         }
         finally
         {

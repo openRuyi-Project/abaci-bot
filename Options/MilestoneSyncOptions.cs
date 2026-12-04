@@ -18,7 +18,7 @@ public class MilestoneSyncOptions
     public bool DryRun { get; set; } = true;
 
     [ConfigField(
-        Description = "Repository whitelist eligible for automated milestone assignment and backfill.",
+        Description = "Repository allowlist eligible for automated milestone assignment and backfill.",
         Format = "array of \"owner/repo\" strings",
         EmptyBehavior = "milestone synchronization is disabled globally across all repositories.",
         Example = "[\"openRuyi-Project/openRuyi\"]")]

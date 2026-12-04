@@ -4,7 +4,6 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using abaci_bot.Modules;
 using abaci_bot.Options;
 using abaci_bot.Pipelines;
 using abaci_bot.Services;
@@ -12,13 +11,21 @@ using abaci_bot.Services;
 namespace abaci_bot.Tests;
 
 /// <summary>
-/// Deterministic region-based documentation renderer that projects <see cref="ModuleDocAttribute"/>,
-/// <see cref="ConfigSchemaCatalog"/>, <see cref="GitHubLabels"/>, and <see cref="GovernanceCommentFormatter"/>
+/// Deterministic region-based documentation renderer that projects <see cref="ConfigSchemaCatalog"/>,
+/// <see cref="ModuleDocAttribute"/>, <see cref="GitHubLabels"/>, and <see cref="LabelMutexEngine"/>
 /// into bounded <c>&lt;!-- docs:begin ... --&gt;</c> / <c>&lt;!-- docs:end ... --&gt;</c> regions
-/// without altering surrounding hand-written prose.
+/// in <c>docs/reference/options.md</c>, <c>docs/reference/modules.md</c>, and
+/// <c>docs/concepts/labels.md</c>.
 /// </summary>
 internal static partial class ModuleDocsGenerator
 {
+    public static readonly string[] GeneratedRelativePaths =
+    [
+        "docs/reference/options.md",
+        "docs/reference/modules.md",
+        "docs/concepts/labels.md"
+    ];
+
     public sealed record ModuleDocEntry(
         Type ImplementingType,
         ModuleDocAttribute Attribute,
@@ -73,6 +80,12 @@ internal static partial class ModuleDocsGenerator
         return NormalizeManagedLabels(instance.ManagedLabels);
     }
 
+    private static int ReadModulePriority(Type moduleType)
+    {
+        var instance = (IPullRequestModule)RuntimeHelpers.GetUninitializedObject(moduleType);
+        return instance.Priority;
+    }
+
     internal static IReadOnlyCollection<string> ReadStaticManagedLabels(Type documentedType, ModuleDocAttribute attr)
     {
         var prop = documentedType.GetProperty("ManagedLabels", BindingFlags.Public | BindingFlags.Static);
@@ -109,182 +122,173 @@ internal static partial class ModuleDocsGenerator
             : raw;
     }
 
-    public static string RenderCapabilitiesTable(IReadOnlyList<ModuleDocEntry>? entries = null)
+    public static string RenderOptionsReference(IReadOnlyList<ConfigSectionDescriptor>? sections = null)
+    {
+        var resolved = sections ?? ConfigSchemaCatalog.BuildSections();
+        var sb = new StringBuilder();
+
+        for (var i = 0; i < resolved.Count; i++)
+        {
+            var section = resolved[i];
+            if (i > 0)
+            {
+                sb.Append('\n');
+            }
+
+            sb.Append(CultureInfo.InvariantCulture, $"## {section.SectionName}\n\n");
+            if (!string.IsNullOrWhiteSpace(section.DefaultsSource))
+            {
+                sb.Append(CultureInfo.InvariantCulture, $"Source: `{section.DefaultsSource}`\n\n");
+            }
+
+            var flattened = new List<(string Path, ConfigFieldDescriptor Field)>();
+            FlattenFields(section.Fields, section.SectionName, flattened);
+
+            sb.Append("| Option | Type | Default | Range or allowed | Description |\n");
+            sb.Append("|---|---|---|---|---|\n");
+
+            foreach (var (path, field) in flattened)
+            {
+                var constraints = FormatConstraints(field);
+                var desc = FormatDescription(field);
+                sb.Append(CultureInfo.InvariantCulture,
+                    $"| `{path}` | `{FormatKind(field)}` | {EscapePipe(FormatDefault(field.DefaultValue, field.Kind))} | {EscapePipe(constraints)} | {EscapePipe(desc)} |\n");
+            }
+        }
+
+        return sb.ToString().TrimEnd('\n');
+    }
+
+    public static string RenderModulesReference(
+        IReadOnlyList<ModuleDocEntry>? entries = null,
+        IReadOnlyDictionary<string, ConfigSectionDescriptor>? sectionsByName = null)
+    {
+        var resolved = entries ?? DiscoverModuleDocs();
+        var sections = sectionsByName ?? ConfigSchemaCatalog.BuildSections()
+            .ToDictionary(s => s.SectionName, s => s, StringComparer.Ordinal);
+
+        var modules = resolved
+            .Where(e => e.Attribute.Kind == ModuleDocKind.Module)
+            .OrderBy(e => ReadModulePriority(e.ImplementingType))
+            .ThenBy(e => e.Attribute.Slug, StringComparer.Ordinal)
+            .ToList();
+
+        var services = resolved
+            .Where(e => e.Attribute.Kind == ModuleDocKind.Service)
+            .OrderBy(e => e.Attribute.DisplayOrder)
+            .ThenBy(e => e.Attribute.Slug, StringComparer.Ordinal)
+            .ToList();
+
+        var sb = new StringBuilder();
+
+        sb.Append("## Pipeline modules\n\n");
+        sb.Append("| Module | Priority | Summary | Triggers | Writes | Options |\n");
+        sb.Append("|---|---|---|---|---|---|\n");
+
+        foreach (var entry in modules)
+        {
+            var attr = entry.Attribute;
+            var priority = ReadModulePriority(entry.ImplementingType);
+            var triggers = string.Join(", ", attr.Triggers.Select(static t => $"`{t}`"));
+            var writes = string.Join(", ", attr.Writes);
+            var optionsCell = FormatOptionsSectionLink(attr.OptionsSection, sections);
+
+            sb.Append(CultureInfo.InvariantCulture,
+                $"| **{EscapePipe(attr.DisplayName)}** | `{priority}` | {EscapePipe(attr.Summary)} | {EscapePipe(triggers)} | {EscapePipe(writes)} | {optionsCell} |\n");
+        }
+
+        sb.Append("\n## Background services\n\n");
+        sb.Append("| Service | Summary | Triggers | Writes | Permissions | Options |\n");
+        sb.Append("|---|---|---|---|---|---|\n");
+
+        foreach (var entry in services)
+        {
+            var attr = entry.Attribute;
+            var triggers = string.Join(", ", attr.Triggers.Select(static t => $"`{t}`"));
+            var writes = string.Join(", ", attr.Writes);
+            var permissions = string.Join(", ", attr.Permissions);
+            var optionsCell = FormatOptionsSectionLink(attr.OptionsSection, sections);
+
+            sb.Append(CultureInfo.InvariantCulture,
+                $"| **{EscapePipe(attr.DisplayName)}** | {EscapePipe(attr.Summary)} | {EscapePipe(triggers)} | {EscapePipe(writes)} | {EscapePipe(permissions)} | {optionsCell} |\n");
+        }
+
+        return sb.ToString().TrimEnd('\n');
+    }
+
+    public static string RenderLabelsReference(IReadOnlyList<ModuleDocEntry>? entries = null)
     {
         var resolved = entries ?? DiscoverModuleDocs();
         var sb = new StringBuilder();
-        sb.Append("| Module | Scope & Function | Documentation |\n");
-        sb.Append("|---|---|---|\n");
 
+        sb.Append("### Mutex groups\n\n");
+        sb.Append("| Group | Labels |\n");
+        sb.Append("|---|---|\n");
+
+        foreach (var (groupName, groupLabels) in MutexGroupCatalog)
+        {
+            var formattedLabels = string.Join(", ", groupLabels.Select(static l => $"`{l}`"));
+            sb.Append(CultureInfo.InvariantCulture, $"| **{EscapePipe(groupName)}** | {EscapePipe(formattedLabels)} |\n");
+        }
+
+        var ownersByLabel = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         foreach (var entry in resolved)
         {
-            var attr = entry.Attribute;
-            var linkTarget = string.IsNullOrWhiteSpace(attr.Anchor)
-                ? $"docs/modules/{attr.Slug}.md"
-                : $"docs/modules/{attr.Slug}.md#{attr.Anchor}";
-            sb.Append(CultureInfo.InvariantCulture, $"| **{EscapePipe(attr.DisplayName)}** | {EscapePipe(attr.Summary)} | [`{linkTarget}`]({linkTarget}) |\n");
+            foreach (var label in entry.ManagedLabels)
+            {
+                if (!ownersByLabel.TryGetValue(label, out var owners))
+                {
+                    owners = [];
+                    ownersByLabel[label] = owners;
+                }
+
+                if (!owners.Contains(entry.Attribute.DisplayName, StringComparer.Ordinal))
+                {
+                    owners.Add(entry.Attribute.DisplayName);
+                }
+            }
         }
 
-        return sb.ToString().TrimEnd('\n');
-    }
-
-    public static string RenderAtAGlance(
-        IReadOnlyList<ModuleDocEntry> slugEntries,
-        IReadOnlyDictionary<string, ConfigSectionDescriptor> sectionsByName)
-    {
-        var primary = slugEntries[0];
-        var attr = primary.Attribute;
-        var triggers = slugEntries.SelectMany(e => e.Attribute.Triggers).Distinct(StringComparer.Ordinal);
-        var writes = slugEntries.SelectMany(e => e.Attribute.Writes).Distinct(StringComparer.Ordinal);
-        var permissions = slugEntries.SelectMany(e => e.Attribute.Permissions).Distinct(StringComparer.Ordinal);
-
-        var sb = new StringBuilder();
-        sb.Append("| Item | Value |\n");
-        sb.Append("|---|---|\n");
-        sb.Append(CultureInfo.InvariantCulture, $"| Triggers | {EscapePipe(string.Join(", ", triggers.Select(static t => $"`{t}`")))} |\n");
-        sb.Append(CultureInfo.InvariantCulture, $"| Writes | {EscapePipe(string.Join(", ", writes))} |\n");
-        sb.Append(CultureInfo.InvariantCulture, $"| Defaults | {EscapePipe(BuildDefaultsSummary(attr.OptionsSection, sectionsByName))} |\n");
-        sb.Append(CultureInfo.InvariantCulture, $"| Permissions | {EscapePipe(string.Join(", ", permissions))} |\n");
-
-        if (!string.IsNullOrWhiteSpace(attr.AdvancedDocPath))
-        {
-            sb.Append(CultureInfo.InvariantCulture, $"| Advanced guide | [{Path.GetFileName(attr.AdvancedDocPath)}]({attr.AdvancedDocPath}) |\n");
-        }
-
-        return sb.ToString().TrimEnd('\n');
-    }
-
-    public static string RenderBasicConfigurationTable(
-        string sectionName,
-        IReadOnlyDictionary<string, ConfigSectionDescriptor> sectionsByName)
-    {
-        if (!sectionsByName.TryGetValue(sectionName, out var section))
-        {
-            throw new InvalidOperationException($"Unknown configuration section '{sectionName}' referenced by [ModuleDoc].");
-        }
-
-        var basicFields = section.Fields
-            .Where(f => !f.Advanced)
+        var allLabels = typeof(GitHubLabels)
+            .GetFields(BindingFlags.Public | BindingFlags.Static)
+            .Where(field => field.IsLiteral && field.FieldType == typeof(string))
+            .Select(field => (string)field.GetRawConstantValue()!)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(value => value, StringComparer.Ordinal)
             .ToList();
 
-        return RenderFieldTable(basicFields, prefix: sectionName);
-    }
+        sb.Append("\n### Managed labels\n\n");
+        sb.Append("| Label | Mutex group | Managed by |\n");
+        sb.Append("|---|---|---|\n");
 
-    public static string RenderFullConfigurationTable(
-        string targetSpec,
-        IReadOnlyDictionary<string, ConfigSectionDescriptor> sectionsByName)
-    {
-        var parts = targetSpec.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        var sectionName = parts[0];
-        if (!sectionsByName.TryGetValue(sectionName, out var section))
-        {
-            throw new InvalidOperationException($"Unknown configuration section '{sectionName}' in configuration-full:{targetSpec}.");
-        }
-
-        IReadOnlyList<ConfigFieldDescriptor> fields = section.Fields;
-        var prefix = sectionName;
-
-        if (parts.Length >= 2)
-        {
-            var nested = fields.FirstOrDefault(f => string.Equals(f.Name, parts[1], StringComparison.Ordinal));
-            if (nested == null)
-            {
-                throw new InvalidOperationException($"Unknown nested field '{parts[1]}' in section '{sectionName}'.");
-            }
-
-            fields = nested.NestedFields;
-            prefix = $"{sectionName}:{nested.Name}";
-        }
-
-        var flattened = new List<(string Path, ConfigFieldDescriptor Field)>();
-        FlattenFields(fields, prefix, flattened);
-
-        var sb = new StringBuilder();
-        sb.Append("| Option | Type | Default | Range / Allowed | Description |\n");
-        sb.Append("|---|---|---|---|---|\n");
-
-        foreach (var (path, field) in flattened)
-        {
-            var constraints = FormatConstraints(field);
-            var desc = FormatDescription(field);
-            sb.Append(CultureInfo.InvariantCulture, $"| `{path}` | `{FormatKind(field)}` | {EscapePipe(FormatDefault(field.DefaultValue, field.Kind))} | {EscapePipe(constraints)} | {EscapePipe(desc)} |\n");
-        }
-
-        return sb.ToString().TrimEnd('\n');
-    }
-
-    public static string RenderLabelsTable(IReadOnlyCollection<string> labels)
-    {
-        var sb = new StringBuilder();
-        sb.Append("| Label | Mutex Group |\n");
-        sb.Append("|---|---|\n");
-
-        foreach (var label in labels)
+        foreach (var label in allLabels)
         {
             var group = ResolveMutexGroup(label);
-            sb.Append(CultureInfo.InvariantCulture, $"| `{label}` | {EscapePipe(group)} |\n");
+            string managedBy;
+            if (string.Equals(label, GitHubLabels.TypeBuildFailure, StringComparison.Ordinal))
+            {
+                managedBy = "Reserved constant (not written)";
+            }
+            else if (ownersByLabel.TryGetValue(label, out var owners) && owners.Count > 0)
+            {
+                managedBy = string.Join(", ", owners);
+            }
+            else
+            {
+                managedBy = "Background services";
+            }
+
+            sb.Append(CultureInfo.InvariantCulture, $"| `{label}` | {EscapePipe(group)} | {EscapePipe(managedBy)} |\n");
         }
 
         return sb.ToString().TrimEnd('\n');
-    }
-
-    public static string RenderExampleBlock(string slug)
-    {
-        var formatter = new GovernanceCommentFormatter();
-        return slug switch
-        {
-            "rebuild-impact" => WrapTextFence(
-                formatter.FormatRebuildGateBlocked(["glibc"], 16540, 1001, "Rolling")),
-            "wip-draft" => WrapTextFence(
-                formatter.FormatWipTip(WipTipKind.Draft, "https://github.com/openRuyi-Project/openRuyi/pull/42")),
-            "abi-compliance" => WrapTextFence(
-                formatter.FormatAbiBreakingChange("1 function with some indirect sub-type change:\n  [C] 'function int foo(int)' has some indirect sub-type changes")),
-            "spdx-compliance" => WrapTextFence(
-                formatter.FormatSpdxLicenseIssue([("SPECS/example/example.spec", "GPLv3+", "Unknown or deprecated SPDX identifier; use GPL-3.0-or-later.")])),
-            "vulnerability" => WrapTextFence(
-                formatter.FormatCveBreakdown([("CVE-2024-1234", 7.5, GitHubLabels.Severity2, "OSV.dev")])),
-            "package-update" => WrapTextFence(
-                $"OBS Blocked Issue Title: {ObsPostMergeVerifier.BuildObsBlockedIssueTitle("curl")}"),
-            _ => throw new InvalidOperationException($"No deterministic formatter example registered for slug '{slug}'.")
-        };
     }
 
     public static IReadOnlyList<RegionUpdateResult> ProcessRepository(string repoRoot, bool writeChanges)
     {
         var entries = DiscoverModuleDocs();
-        var entriesBySlug = entries
-            .GroupBy(e => e.Attribute.Slug, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
-        var sectionsByName = ConfigSchemaCatalog.BuildSections()
-            .ToDictionary(s => s.SectionName, s => s, StringComparer.Ordinal);
-
-        var candidateFiles = new List<string> { "README.md" };
-        var modulesDir = Path.Combine(repoRoot, "docs", "modules");
-        if (Directory.Exists(modulesDir))
-        {
-            candidateFiles.AddRange(
-                Directory.GetFiles(modulesDir, "*.md", SearchOption.TopDirectoryOnly)
-                    .OrderBy(static p => p, StringComparer.Ordinal)
-                    .Select(p => Path.GetRelativePath(repoRoot, p)));
-        }
-
-        var advancedDir = Path.Combine(repoRoot, "docs", "advanced");
-        if (Directory.Exists(advancedDir))
-        {
-            candidateFiles.AddRange(
-                Directory.GetFiles(advancedDir, "*.md", SearchOption.TopDirectoryOnly)
-                    .OrderBy(static p => p, StringComparer.Ordinal)
-                    .Select(p => Path.GetRelativePath(repoRoot, p)));
-        }
-
-        var internalsDir = Path.Combine(repoRoot, "docs", "internals");
-        if (Directory.Exists(internalsDir))
-        {
-            candidateFiles.AddRange(
-                Directory.GetFiles(internalsDir, "*.md", SearchOption.TopDirectoryOnly)
-                    .OrderBy(static p => p, StringComparer.Ordinal)
-                    .Select(p => Path.GetRelativePath(repoRoot, p)));
-        }
+        var sections = ConfigSchemaCatalog.BuildSections();
+        var sectionsByName = sections.ToDictionary(s => s.SectionName, s => s, StringComparer.Ordinal);
 
         var canonicalRoot = Path.GetFullPath(repoRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
             + Path.DirectorySeparatorChar;
@@ -292,7 +296,7 @@ internal static partial class ModuleDocsGenerator
         var results = new List<RegionUpdateResult>();
         var pendingWrites = new List<(string FullPath, string Content)>();
 
-        foreach (var relativePath in candidateFiles)
+        foreach (var relativePath in GeneratedRelativePaths)
         {
             var fullPath = Path.GetFullPath(Path.Combine(repoRoot, relativePath));
             if (!fullPath.StartsWith(canonicalRoot, pathComparison))
@@ -311,23 +315,14 @@ internal static partial class ModuleDocsGenerator
             }
 
             var original = NormalizeLf(File.ReadAllText(fullPath));
-            var slug = Path.GetFileNameWithoutExtension(relativePath);
-            var isModulePage = relativePath.Replace('\\', '/').StartsWith("docs/modules/", StringComparison.OrdinalIgnoreCase);
-
             var beginCount = RegionBeginRegex().Count(original);
             var matchedCount = 0;
+
             var updated = RegionRegex().Replace(original, match =>
             {
                 matchedCount++;
                 var regionName = match.Groups[1].Value;
-                var rendered = RenderRegion(
-                    regionName,
-                    relativePath,
-                    isModulePage ? slug : null,
-                    entries,
-                    entriesBySlug,
-                    sectionsByName);
-
+                var rendered = RenderRegion(regionName, relativePath, entries, sections, sectionsByName);
                 return $"<!-- docs:begin {regionName} -->\n{rendered}\n<!-- docs:end {regionName} -->";
             });
 
@@ -374,56 +369,30 @@ internal static partial class ModuleDocsGenerator
     private static string RenderRegion(
         string regionName,
         string relativePath,
-        string? slug,
-        IReadOnlyList<ModuleDocEntry> allEntries,
-        IReadOnlyDictionary<string, List<ModuleDocEntry>> entriesBySlug,
+        IReadOnlyList<ModuleDocEntry> entries,
+        IReadOnlyList<ConfigSectionDescriptor> sections,
         IReadOnlyDictionary<string, ConfigSectionDescriptor> sectionsByName)
     {
-        if (string.Equals(regionName, "capabilities", StringComparison.Ordinal))
+        return regionName switch
         {
-            return RenderCapabilitiesTable(allEntries);
-        }
-
-        if (regionName.StartsWith("configuration-full:", StringComparison.Ordinal))
-        {
-            var spec = regionName["configuration-full:".Length..];
-            return RenderFullConfigurationTable(spec, sectionsByName);
-        }
-
-        if (slug != null && entriesBySlug.TryGetValue(slug, out var slugEntries))
-        {
-            var primary = slugEntries[0];
-            return regionName switch
-            {
-                "at-a-glance" => RenderAtAGlance(slugEntries, sectionsByName),
-                "configuration-basic" when !string.IsNullOrWhiteSpace(primary.Attribute.OptionsSection) =>
-                    RenderBasicConfigurationTable(primary.Attribute.OptionsSection!, sectionsByName),
-                "labels" => RenderLabelsTable(
-                    slugEntries.SelectMany(e => e.ManagedLabels).Distinct(StringComparer.Ordinal).ToList()),
-                "examples" => RenderExampleBlock(slug),
-                _ => throw new InvalidOperationException(
-                    $"Unsupported docs region '{regionName}' in '{relativePath}'.")
-            };
-        }
-
-        throw new InvalidOperationException($"Unsupported docs region '{regionName}' in '{relativePath}'.");
+            "options-reference" => RenderOptionsReference(sections),
+            "modules-reference" => RenderModulesReference(entries, sectionsByName),
+            "labels-reference" => RenderLabelsReference(entries),
+            _ => throw new InvalidOperationException($"Unsupported docs region '{regionName}' in '{relativePath}'.")
+        };
     }
 
-    private static string RenderFieldTable(IReadOnlyList<ConfigFieldDescriptor> fields, string prefix)
+    private static string FormatOptionsSectionLink(
+        string? optionsSection,
+        IReadOnlyDictionary<string, ConfigSectionDescriptor> sectionsByName)
     {
-        var sb = new StringBuilder();
-        sb.Append("| Option | Type | Default | Range / Allowed | Description |\n");
-        sb.Append("|---|---|---|---|---|\n");
-
-        foreach (var field in fields)
+        if (string.IsNullOrWhiteSpace(optionsSection) || !sectionsByName.ContainsKey(optionsSection))
         {
-            var name = $"{prefix}:{field.Name}";
-            var constraints = FormatConstraints(field);
-            var desc = FormatDescription(field);
-            sb.Append(CultureInfo.InvariantCulture, $"| `{name}` | `{FormatKind(field)}` | {EscapePipe(FormatDefault(field.DefaultValue, field.Kind))} | {EscapePipe(constraints)} | {EscapePipe(desc)} |\n");
+            return "—";
         }
 
-        return sb.ToString().TrimEnd('\n');
+        var anchor = optionsSection.ToLowerInvariant();
+        return $"[`{optionsSection}`](options.md#{anchor})";
     }
 
     private static string FormatConstraints(ConfigFieldDescriptor field)
@@ -457,14 +426,23 @@ internal static partial class ModuleDocsGenerator
     {
         var desc = NormalizeSingleLine(field.Description ?? string.Empty);
 
-        if (!string.IsNullOrWhiteSpace(field.EmptyBehavior))
+        var isNullable = !field.ClrType.IsValueType || Nullable.GetUnderlyingType(field.ClrType) != null;
+        var supportsEmptyClause = isNullable || field.Kind is
+            ConfigFieldKind.String or
+            ConfigFieldKind.StringArray or
+            ConfigFieldKind.ObjectArray or
+            ConfigFieldKind.StringMap or
+            ConfigFieldKind.NestedObject;
+
+        if (supportsEmptyClause && !string.IsNullOrWhiteSpace(field.EmptyBehavior))
         {
             var empty = NormalizeSingleLine(field.EmptyBehavior);
-            if (!desc.Contains(empty, StringComparison.OrdinalIgnoreCase))
+            if (!desc.Contains(empty, StringComparison.OrdinalIgnoreCase) &&
+                !empty.StartsWith("Values outside", StringComparison.OrdinalIgnoreCase))
             {
                 desc = desc.Length > 0
-                    ? $"{desc} Empty/zero: {empty}"
-                    : $"Empty/zero: {empty}";
+                    ? $"{desc} When empty: {empty}"
+                    : $"When empty: {empty}";
             }
         }
 
@@ -493,29 +471,6 @@ internal static partial class ModuleDocsGenerator
                 output.Add((path, field));
             }
         }
-    }
-
-    private static string BuildDefaultsSummary(
-        string? optionsSection,
-        IReadOnlyDictionary<string, ConfigSectionDescriptor> sectionsByName)
-    {
-        if (string.IsNullOrWhiteSpace(optionsSection) ||
-            !sectionsByName.TryGetValue(optionsSection, out var section))
-        {
-            return "Always active (no configuration section)";
-        }
-
-        var parts = new List<string>();
-        foreach (var key in new[] { "Enabled", "DryRun" })
-        {
-            var field = section.Fields.FirstOrDefault(f => string.Equals(f.Name, key, StringComparison.Ordinal));
-            if (field != null)
-            {
-                parts.Add($"`{key}={FormatDefault(field.DefaultValue).Trim('`')}`");
-            }
-        }
-
-        return parts.Count > 0 ? string.Join(", ", parts) : $"Section `{optionsSection}`";
     }
 
     private static string FormatKind(ConfigFieldDescriptor field)
@@ -574,9 +529,6 @@ internal static partial class ModuleDocsGenerator
 
         return "Standalone";
     }
-
-    private static string WrapTextFence(string content) =>
-        $"```text\n{NormalizeLf(content).TrimEnd('\n')}\n```";
 
     private static string EscapePipe(string text) => text.Replace("|", "\\|", StringComparison.Ordinal);
 
