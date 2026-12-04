@@ -64,8 +64,10 @@ and prepare the persistent state directory.
    }
    ```
 
-2. Export `GitHubApp__AppId`, `GitHubApp__InstallationId`, `GitHubApp__WebhookSecret`, and
-   `GitHubApp__PrivateKey` as environment variables. See
+2. Create a protected `.env` file (`chmod 600 .env`) in the same directory with
+   `GitHubApp__AppId`, `GitHubApp__InstallationId`, `GitHubApp__WebhookSecret`, and
+   `GitHubApp__PrivateKey`. `docker-compose.yml` loads `.env` into the container automatically
+   (while `--env-file deployment-manifest.env` supplies only image digest metadata). See
    [Set secrets with environment variables](guides/configure.md#set-secrets-with-environment-variables).
 3. Create the persistent `state/` directory owned by the non-root container user (`uid 1654`) and
    restrict `appsettings.json` permissions. See

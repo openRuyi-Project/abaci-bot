@@ -22,7 +22,9 @@ A healthy instance returns HTTP `200` with build and deployment metadata (`statu
 
 If `WebhookDispatcher` has zero alive workers while workers are configured
 (`ConfiguredWorkers > 0 && AliveWorkers == 0`), `/health` returns **HTTP `503`** with
-`"status": "degraded"` so Docker or Kubernetes restarts the container.
+`"status": "degraded"`. In Docker Compose, the healthcheck marks the container as `unhealthy`,
+but `restart: unless-stopped` does not restart a running container solely because it is unhealthy;
+automatic restarts require a Kubernetes liveness probe or an external restarter.
 
 ## Inspect runtime state with the verbose health endpoint
 

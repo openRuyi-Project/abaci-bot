@@ -57,8 +57,9 @@ Register one GitHub App per organization.
 
 Run the official container image as non-root user `1654:1654`.
 
-1. Create `/opt/abaci-bot/` with `appsettings.json` (see [Configure the bot](configure.md)) and
-   `docker-compose.yml`:
+1. Create `/opt/abaci-bot/` with `appsettings.json` (see [Configure the bot](configure.md)), a
+   `chmod 600` `.env` file containing `GitHubApp__AppId`, `GitHubApp__InstallationId`,
+   `GitHubApp__WebhookSecret`, and `GitHubApp__PrivateKey`, and `docker-compose.yml`:
 
    ```yaml
    services:
@@ -72,6 +73,9 @@ Run the official container image as non-root user `1654:1654`.
        volumes:
          - ./appsettings.json:/app/appsettings.json:ro
          - ./state:/state
+       env_file:
+         - path: .env
+           required: false
        environment:
          - ASPNETCORE_ENVIRONMENT=Production
          - ASPNETCORE_HTTP_PORTS=3456
@@ -88,28 +92,32 @@ Run the official container image as non-root user `1654:1654`.
        user: "1654:1654"
    ```
 
-2. Create the persistent state directory with UID/GID `1654:1654` ownership before starting the
-   container:
+2. Create the persistent state directory with UID/GID `1654:1654` ownership and restrict file
+   permissions before starting the container:
 
    ```bash
    mkdir -p state
    sudo chown 1654:1654 state
    sudo chown 1654:1654 appsettings.json && chmod 600 appsettings.json
+   chmod 600 .env
    ```
 
-3. Pull the release manifest (which sets `ABACI_IMAGE_DIGEST`) and start the container:
+3. Pull the release manifest (which sets `ABACI_IMAGE_DIGEST` for Compose interpolation, while
+   service-level `env_file` injects `.env` into the container) and start the container:
 
    ```bash
    gh run download -R openRuyi-Project/abaci-bot --name deployment-manifest --dir .
    docker compose --env-file deployment-manifest.env up -d
    ```
 
-   If you build a local image instead of pulling from GHCR, run
+   Note that variables loaded via `env_file` remain visible to host administrators in
+   `docker inspect`. If you build a local image instead of pulling from GHCR, run
    `./scripts/docker-build.sh -t abaci-bot:local` so commit metadata is embedded automatically.
 
 ## Optional: Deploy with systemd and Nginx
 
-For bare-metal Fedora 45 hosts, install native tools and configure a systemd unit plus Nginx TLS.
+For bare-metal Fedora 45 hosts, install native tools, download the release binary, and configure a
+systemd unit plus Nginx TLS.
 
 1. Install host dependencies and create a dedicated service user:
 
@@ -120,16 +128,66 @@ For bare-metal Fedora 45 hosts, install native tools and configure a systemd uni
    sudo chown -R abaci:abaci /opt/abaci-bot /var/lib/abaci-bot
    ```
 
-2. Create `/etc/systemd/system/abaci-bot.service` with `User=abaci`, `StateDirectory=abaci-bot`,
-   `Environment=ASPNETCORE_HTTP_PORTS=3456`, `Environment=BotState__StateDirectory=/var/lib/abaci-bot`,
-   and `EnvironmentFile=-/etc/default/abaci-bot`, then enable it:
+2. Download the self-contained Linux x64 binary from GitHub Releases and make it executable:
+
+   ```bash
+   gh release download -R openRuyi-Project/abaci-bot -p abaci-bot -D /opt/abaci-bot
+   sudo chmod 755 /opt/abaci-bot/abaci-bot
+   sudo chown abaci:abaci /opt/abaci-bot/abaci-bot
+   ```
+
+   To build from source instead, run
+   `dotnet publish abaci-bot.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -o /opt/abaci-bot`.
+
+3. Create `/opt/abaci-bot/appsettings.json` (see
+   [Create a minimal configuration file](configure.md#create-a-minimal-configuration-file)) and
+   `/etc/default/abaci-bot` with your `GitHubApp__*` credentials (include `GitHubApp__TeamName` if
+   it is not in `appsettings.json`), then restrict permissions:
+
+   ```bash
+   sudo chown abaci:abaci /opt/abaci-bot/appsettings.json && sudo chmod 600 /opt/abaci-bot/appsettings.json
+   sudo chown root:abaci /etc/default/abaci-bot && sudo chmod 640 /etc/default/abaci-bot
+   ```
+
+4. Create `/etc/systemd/system/abaci-bot.service` and enable it:
+
+   ```ini
+   [Unit]
+   Description=abaci-bot GitHub governance daemon
+   After=network.target network-online.target
+   Wants=network-online.target
+
+   [Service]
+   Type=simple
+   User=abaci
+   Group=abaci
+   WorkingDirectory=/opt/abaci-bot
+   ExecStart=/opt/abaci-bot/abaci-bot
+   Restart=always
+   RestartSec=10
+   KillMode=process
+   TimeoutStopSec=60
+   LimitNOFILE=65536
+   ProtectSystem=full
+   ProtectHome=true
+   NoNewPrivileges=true
+   PrivateTmp=true
+   StateDirectory=abaci-bot
+   Environment=ASPNETCORE_ENVIRONMENT=Production
+   Environment=ASPNETCORE_HTTP_PORTS=3456
+   Environment=BotState__StateDirectory=/var/lib/abaci-bot
+   EnvironmentFile=-/etc/default/abaci-bot
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
 
    ```bash
    sudo systemctl daemon-reload
    sudo systemctl enable --now abaci-bot
    ```
 
-3. Configure Nginx to terminate TLS on port `443`, proxy `/` to `http://127.0.0.1:3456` with
+5. Configure Nginx to terminate TLS on port `443`, proxy `/` to `http://127.0.0.1:3456` with
    `client_max_body_size 25M` and `proxy_read_timeout 60s`, and restrict `/health?verbose=true` to
    internal networks.
 

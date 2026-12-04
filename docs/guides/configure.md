@@ -39,17 +39,20 @@ Create `appsettings.json` with non-secret deployment settings.
 
 ## Set secrets with environment variables
 
-Pass credentials through environment variables or a protected env file instead of committing
-secrets to Git:
+Store credentials in a protected `.env` file (`chmod 600 .env`, loaded by `docker-compose.yml`) or
+in `/etc/default/abaci-bot` (loaded by systemd) instead of committing secrets to Git:
 
-```bash
-export GitHubApp__AppId="123456"
-export GitHubApp__InstallationId="78901234"
-export GitHubApp__WebhookSecret="<webhook-secret>"
-export GitHubApp__PrivateKey="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
+```ini
+GitHubApp__AppId=123456
+GitHubApp__InstallationId=78901234
+GitHubApp__WebhookSecret=<webhook-secret>
+GitHubApp__PrivateKey="-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
 ```
 
-Literal `\n` sequences in `GitHubApp:PrivateKey` are converted to newlines automatically at startup.
+If you omit `GitHubApp:TeamName` from `appsettings.json`, also set `GitHubApp__TeamName` in the
+environment file. Literal `\n` sequences in `GitHubApp:PrivateKey` are converted to newlines
+automatically at startup. Note that container environment variables remain visible to host
+administrators via `docker inspect`.
 
 ## Configure the persistent state directory
 
