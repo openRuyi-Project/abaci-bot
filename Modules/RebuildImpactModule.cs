@@ -19,7 +19,6 @@ namespace abaci_bot.Modules;
     DisplayName = "Rebuild Impact",
     Summary = "Computes transitive reverse build dependencies via RPM repodata; gates heavy PRs.",
     OptionsSection = "RebuildImpact",
-    AdvancedDocPath = "../advanced/obs-verification.md",
     Triggers = ["pull_request.opened", "pull_request.synchronize", "pull_request.reopened", "pull_request.ready_for_review", "pull_request.edited"],
     Writes = ["labels", "comments"],
     Permissions = ["Issues: read & write", "Pull requests: read"],

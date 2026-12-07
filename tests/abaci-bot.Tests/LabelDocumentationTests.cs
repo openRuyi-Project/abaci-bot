@@ -10,8 +10,8 @@ public class LabelDocumentationTests
     public void EveryManagedLabel_IsDocumentedInLabelsReference()
     {
         var docsPath = Path.GetFullPath(Path.Combine(
-            AppContext.BaseDirectory, "..", "..", "..", "..", "..", "docs", "labels.md"));
-        Assert.True(File.Exists(docsPath), $"docs/labels.md must exist at {docsPath}");
+            AppContext.BaseDirectory, "..", "..", "..", "..", "..", "docs", "concepts", "labels.md"));
+        Assert.True(File.Exists(docsPath), $"docs/concepts/labels.md must exist at {docsPath}");
 
         var docs = File.ReadAllText(docsPath);
         var labels = typeof(GitHubLabels)
@@ -32,6 +32,6 @@ public class LabelDocumentationTests
 
         Assert.True(
             missing.Count == 0,
-            $"docs/labels.md is missing managed label(s): {string.Join(", ", missing)}");
+            $"docs/concepts/labels.md is missing managed label(s): {string.Join(", ", missing)}");
     }
 }

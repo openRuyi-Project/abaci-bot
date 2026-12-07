@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using abaci_bot.Options;
@@ -29,7 +28,7 @@ public partial class ModuleDocumentationContractTests
         }
 
         var results = ModuleDocsGenerator.ProcessRepository(RepoRoot, writeChanges: updateMode);
-        Assert.NotEmpty(results);
+        Assert.Equal(ModuleDocsGenerator.GeneratedRelativePaths.Length, results.Count);
 
         if (updateMode)
         {
@@ -74,11 +73,6 @@ public partial class ModuleDocumentationContractTests
         foreach (var entry in entries)
         {
             var attr = entry.Attribute;
-            var userPage = Path.Combine(RepoRoot, "docs", "modules", $"{attr.Slug}.md");
-            var internalsPage = Path.Combine(RepoRoot, "docs", "internals", $"{attr.Slug}.md");
-            Assert.True(File.Exists(userPage), $"Missing user doc '{userPage}' for '{entry.ImplementingType.Name}'.");
-            Assert.True(File.Exists(internalsPage), $"Missing internals doc '{internalsPage}' for '{entry.ImplementingType.Name}'.");
-
             if (!string.IsNullOrWhiteSpace(attr.OptionsSection))
             {
                 Assert.True(
@@ -100,9 +94,17 @@ public partial class ModuleDocumentationContractTests
             }
         }
 
-        var readme = File.ReadAllText(Path.Combine(RepoRoot, "README.md"));
-        Assert.Contains("<!-- docs:begin capabilities -->", readme, StringComparison.Ordinal);
-        Assert.Contains("<!-- docs:end capabilities -->", readme, StringComparison.Ordinal);
+        var optionsDoc = File.ReadAllText(Path.Combine(RepoRoot, "docs", "reference", "options.md"));
+        Assert.Contains("<!-- docs:begin options-reference -->", optionsDoc, StringComparison.Ordinal);
+        Assert.Contains("<!-- docs:end options-reference -->", optionsDoc, StringComparison.Ordinal);
+
+        var modulesDoc = File.ReadAllText(Path.Combine(RepoRoot, "docs", "reference", "modules.md"));
+        Assert.Contains("<!-- docs:begin modules-reference -->", modulesDoc, StringComparison.Ordinal);
+        Assert.Contains("<!-- docs:end modules-reference -->", modulesDoc, StringComparison.Ordinal);
+
+        var labelsDoc = File.ReadAllText(Path.Combine(RepoRoot, "docs", "concepts", "labels.md"));
+        Assert.Contains("<!-- docs:begin labels-reference -->", labelsDoc, StringComparison.Ordinal);
+        Assert.Contains("<!-- docs:end labels-reference -->", labelsDoc, StringComparison.Ordinal);
 
         var allowedInternalHostedServices = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -132,6 +134,7 @@ public partial class ModuleDocumentationContractTests
                 hasDoc || allowedInternalHostedServices.Contains(serviceType.Name),
                 $"IHostedService '{serviceType.Name}' must either carry [ModuleDoc] or be listed in allowedInternalHostedServices.");
         }
+
         var programText = File.ReadAllText(Path.Combine(RepoRoot, "Program.cs"));
         var registeredHostedServices = new HashSet<string>(StringComparer.Ordinal);
         foreach (Match match in Regex.Matches(programText, @"AddHostedService<([A-Za-z0-9_]+)>"))
@@ -150,72 +153,22 @@ public partial class ModuleDocumentationContractTests
     }
 
     [Fact]
-    public void UserModulePages_SatisfyCodeContracts()
-    {
-        var entriesBySlug = ModuleDocsGenerator.DiscoverModuleDocs()
-            .GroupBy(e => e.Attribute.Slug, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
-
-        var modulesDir = Path.Combine(RepoRoot, "docs", "modules");
-        var files = Directory.GetFiles(modulesDir, "*.md", SearchOption.TopDirectoryOnly)
-            .OrderBy(static p => p, StringComparer.Ordinal)
-            .ToList();
-
-        Assert.NotEmpty(files);
-
-        foreach (var file in files)
-        {
-            var slug = Path.GetFileNameWithoutExtension(file);
-            var raw = File.ReadAllText(file).Replace("\r\n", "\n", StringComparison.Ordinal);
-            Assert.Contains($"../internals/{slug}.md", raw, StringComparison.Ordinal);
-
-            if (entriesBySlug.TryGetValue(slug, out var slugEntries))
-            {
-                Assert.Contains("<!-- docs:begin at-a-glance -->", raw, StringComparison.Ordinal);
-                Assert.Contains("<!-- docs:end at-a-glance -->", raw, StringComparison.Ordinal);
-
-                if (slugEntries.Any(e => !string.IsNullOrWhiteSpace(e.Attribute.OptionsSection)))
-                {
-                    Assert.Contains("<!-- docs:begin configuration-basic -->", raw, StringComparison.Ordinal);
-                    Assert.Contains("<!-- docs:end configuration-basic -->", raw, StringComparison.Ordinal);
-                    var configMatch = Regex.Match(raw, @"<!--\s*docs:begin\s+configuration-basic\s*-->\n([\s\S]*?)<!--\s*docs:end\s+configuration-basic\s*-->");
-                    Assert.True(configMatch.Success, $"{slug}.md configuration-basic region must be well-formed.");
-                    var configRows = configMatch.Groups[1].Value
-                        .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                        .Count(l => l.StartsWith('|') && !l.StartsWith("| Option |", StringComparison.Ordinal) && !l.StartsWith("|---|", StringComparison.Ordinal));
-                    Assert.True(configRows >= 1, $"{slug}.md configuration-basic table must contain at least 1 option row.");
-                }
-
-                if (slugEntries.Any(e => e.ManagedLabels.Count > 0 || e.Attribute.Writes.Contains("labels", StringComparer.OrdinalIgnoreCase)))
-                {
-                    Assert.Contains("<!-- docs:begin labels -->", raw, StringComparison.Ordinal);
-                    Assert.Contains("<!-- docs:end labels -->", raw, StringComparison.Ordinal);
-                    var labelsMatch = Regex.Match(raw, @"<!--\s*docs:begin\s+labels\s*-->\n([\s\S]*?)<!--\s*docs:end\s+labels\s*-->");
-                    Assert.True(labelsMatch.Success, $"{slug}.md labels region must be well-formed.");
-                    var dataRows = labelsMatch.Groups[1].Value
-                        .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                        .Count(l => l.StartsWith('|') && !l.StartsWith("| Label |", StringComparison.Ordinal) && !l.StartsWith("|---|", StringComparison.Ordinal));
-                    Assert.True(dataRows >= 1, $"{slug}.md labels table must contain at least 1 label row.");
-                }
-            }
-        }
-    }
-
-    [Fact]
     public void UpdateRepositoryRegions_MalformedBeginRegion_ThrowsWithoutPartialWrites()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), $"docs-gen-test-{Guid.NewGuid():N}");
         try
         {
-            Directory.CreateDirectory(Path.Combine(tempRoot, "docs", "modules"));
-            File.WriteAllText(Path.Combine(tempRoot, "README.md"), "<!-- docs:begin capabilities -->\nstale\n<!-- docs:end capabilities -->\n");
-            var malformedPath = Path.Combine(tempRoot, "docs", "modules", "ai-assistance.md");
-            File.WriteAllText(malformedPath, "<!-- docs:begin at-a-glance -->\nunclosed\n");
+            Directory.CreateDirectory(Path.Combine(tempRoot, "docs", "reference"));
+            var optionsPath = Path.Combine(tempRoot, "docs", "reference", "options.md");
+            var malformedPath = Path.Combine(tempRoot, "docs", "reference", "modules.md");
+
+            File.WriteAllText(optionsPath, "<!-- docs:begin options-reference -->\nstale\n<!-- docs:end options-reference -->\n");
+            File.WriteAllText(malformedPath, "<!-- docs:begin modules-reference -->\nunclosed\n");
 
             var ex = Assert.Throws<InvalidOperationException>(() =>
                 ModuleDocsGenerator.ProcessRepository(tempRoot, writeChanges: true));
-            Assert.Contains("ai-assistance.md", ex.Message, StringComparison.Ordinal);
-            Assert.Contains("stale", File.ReadAllText(Path.Combine(tempRoot, "README.md")), StringComparison.Ordinal);
+            Assert.Contains("modules.md", ex.Message, StringComparison.Ordinal);
+            Assert.Contains("stale", File.ReadAllText(optionsPath), StringComparison.Ordinal);
             Assert.Contains("unclosed", File.ReadAllText(malformedPath), StringComparison.Ordinal);
             Assert.Empty(Directory.GetFiles(tempRoot, "*.tmp", SearchOption.AllDirectories));
         }
@@ -240,37 +193,37 @@ public partial class ModuleDocumentationContractTests
 
         using var unsupportedLocale = JsonDocument.Parse("{\"DefaultLocale\": \"fr\"}");
         var ex1 = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
-            ValidateJsonFields("bot-control-plane", "BotState", unsupportedLocale.RootElement, botState.Fields));
+            ValidateJsonFields("configure", "BotState", unsupportedLocale.RootElement, botState.Fields));
         Assert.Contains("DefaultLocale", ex1.Message, StringComparison.Ordinal);
 
         using var fractionalInteger = JsonDocument.Parse("{\"LocaleRetentionDays\": 1.5}");
         var exInteger = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
-            ValidateJsonFields("bot-control-plane", "BotState", fractionalInteger.RootElement, botState.Fields));
+            ValidateJsonFields("configure", "BotState", fractionalInteger.RootElement, botState.Fields));
         Assert.Contains("LocaleRetentionDays", exInteger.Message, StringComparison.Ordinal);
 
         using var belowLowerBound = JsonDocument.Parse("{\"LocaleRetentionDays\": 0}");
         var exLowerBound = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
-            ValidateJsonFields("bot-control-plane", "BotState", belowLowerBound.RootElement, botState.Fields));
+            ValidateJsonFields("configure", "BotState", belowLowerBound.RootElement, botState.Fields));
         Assert.Contains("LocaleRetentionDays", exLowerBound.Message, StringComparison.Ordinal);
 
         using var badRange = JsonDocument.Parse("{\"StaleDays\": 0}");
         var ex2 = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
-            ValidateJsonFields("stale-lifecycle", "StaleLifecycle", badRange.RootElement, stale.Fields));
+            ValidateJsonFields("configure", "StaleLifecycle", badRange.RootElement, stale.Fields));
         Assert.Contains("StaleDays", ex2.Message, StringComparison.Ordinal);
 
         using var badMap = JsonDocument.Parse("{\"RepositoryDefaultLocales\": {\"org/repo\": 123}}");
         Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
-            ValidateJsonFields("bot-control-plane", "BotState", badMap.RootElement, botState.Fields));
+            ValidateJsonFields("configure", "BotState", badMap.RootElement, botState.Fields));
 
         using var badObjArray = JsonDocument.Parse(
             "{\"DocumentationLinks\": [{\"Title\": \"x\", \"Url\": \"https://example.com\", \"UnknownField\": \"x\"}]}");
         var ex4 = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
-            ValidateJsonFields("wip-draft", "WipDraft", badObjArray.RootElement, wip.Fields));
+            ValidateJsonFields("configure", "WipDraft", badObjArray.RootElement, wip.Fields));
         Assert.Contains("UnknownField", ex4.Message, StringComparison.Ordinal);
 
         using var missingRequiredItemField = JsonDocument.Parse("{\"DocumentationLinks\": [{\"Title\": \"x\"}]}");
         var ex5 = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
-            ValidateJsonFields("wip-draft", "WipDraft", missingRequiredItemField.RootElement, wip.Fields));
+            ValidateJsonFields("configure", "WipDraft", missingRequiredItemField.RootElement, wip.Fields));
         Assert.Contains("Url", ex5.Message, StringComparison.Ordinal);
     }
 
@@ -281,10 +234,10 @@ public partial class ModuleDocumentationContractTests
             .Single(s => string.Equals(s.SectionName, "BotState", StringComparison.Ordinal));
 
         using var wildcardLocale = JsonDocument.Parse("{\"DefaultLocale\": \"en-US\"}");
-        ValidateJsonFields("bot-control-plane", "BotState", wildcardLocale.RootElement, botState.Fields);
+        ValidateJsonFields("configure", "BotState", wildcardLocale.RootElement, botState.Fields);
 
         using var inRangeInteger = JsonDocument.Parse("{\"LocaleRetentionDays\": 30}");
-        ValidateJsonFields("bot-control-plane", "BotState", inRangeInteger.RootElement, botState.Fields);
+        ValidateJsonFields("configure", "BotState", inRangeInteger.RootElement, botState.Fields);
     }
 
     [Fact]
@@ -294,7 +247,7 @@ public partial class ModuleDocumentationContractTests
             .Single(s => string.Equals(s.SectionName, "BotState", StringComparison.Ordinal));
         using var doc = JsonDocument.Parse("{\"StateDirectory\": \"state\"}");
         var ex = Assert.ThrowsAny<Xunit.Sdk.XunitException>(() =>
-            ValidateJsonFields("bot-control-plane", "BotState", doc.RootElement, botState.Fields));
+            ValidateJsonFields("configure", "BotState", doc.RootElement, botState.Fields));
         Assert.Contains("StateDirectory", ex.Message, StringComparison.Ordinal);
     }
 
@@ -336,104 +289,73 @@ public partial class ModuleDocumentationContractTests
     }
 
     [Fact]
-    public void UserModulePages_ConfigBlocksAndKeyReferences_MatchConfigSchemaCatalog()
+    public void Documentation_ConfigBlocksAndKeyReferences_MatchConfigSchemaCatalog()
     {
         var sectionsByName = ConfigSchemaCatalog.BuildSections()
             .ToDictionary(s => s.SectionName, s => s, StringComparer.Ordinal);
-        var entriesBySlug = ModuleDocsGenerator.DiscoverModuleDocs()
-            .GroupBy(e => e.Attribute.Slug, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
 
-        var docDirs = new[]
+        var docsDir = Path.Combine(RepoRoot, "docs");
+        foreach (var file in Directory.GetFiles(docsDir, "*.md", SearchOption.AllDirectories))
         {
-            Path.Combine(RepoRoot, "docs", "modules"),
-            Path.Combine(RepoRoot, "docs", "advanced"),
-            Path.Combine(RepoRoot, "docs", "internals")
-        };
+            var relPath = Path.GetRelativePath(RepoRoot, file).Replace('\\', '/');
+            var raw = File.ReadAllText(file).Replace("\r\n", "\n", StringComparison.Ordinal);
 
-        foreach (var dir in docDirs.Where(Directory.Exists))
-        {
-            var isModulesDir = dir.EndsWith("modules", StringComparison.OrdinalIgnoreCase);
-            foreach (var file in Directory.GetFiles(dir, "*.md", SearchOption.TopDirectoryOnly))
+            var jsonFenceOpenCount = Regex.Matches(
+                raw,
+                @"^```json$",
+                RegexOptions.Multiline | RegexOptions.CultureInvariant).Count;
+            var jsonBlocks = Regex.Matches(
+                raw,
+                @"^```json\n([\s\S]*?)^```$",
+                RegexOptions.Multiline | RegexOptions.CultureInvariant);
+            Assert.True(
+                jsonFenceOpenCount == jsonBlocks.Count,
+                $"{relPath} has {jsonFenceOpenCount} ```json fence(s) but only {jsonBlocks.Count} are closed.");
+
+            foreach (Match jsonMatch in jsonBlocks)
             {
-                var slug = Path.GetFileNameWithoutExtension(file);
-                var raw = File.ReadAllText(file).Replace("\r\n", "\n", StringComparison.Ordinal);
+                using var doc = JsonDocument.Parse(jsonMatch.Groups[1].Value);
+                Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
 
-                var jsonFenceOpenCount = Regex.Matches(
-                    raw,
-                    @"^```json$",
-                    RegexOptions.Multiline | RegexOptions.CultureInvariant).Count;
-                var jsonBlocks = Regex.Matches(
-                    raw,
-                    @"^```json\n([\s\S]*?)^```$",
-                    RegexOptions.Multiline | RegexOptions.CultureInvariant);
-                Assert.True(
-                    jsonFenceOpenCount == jsonBlocks.Count,
-                    $"{slug}.md has {jsonFenceOpenCount} ```json fence(s) but only {jsonBlocks.Count} are closed.");
-
-                foreach (Match jsonMatch in jsonBlocks)
+                foreach (var sectionProp in doc.RootElement.EnumerateObject())
                 {
-                    using var doc = JsonDocument.Parse(jsonMatch.Groups[1].Value);
-                    Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
-
-                    foreach (var sectionProp in doc.RootElement.EnumerateObject())
-                    {
-                        Assert.True(
-                            sectionsByName.TryGetValue(sectionProp.Name, out var section),
-                            $"{slug}.md JSON example references unknown section '{sectionProp.Name}'.");
-
-                        if (isModulesDir && entriesBySlug.TryGetValue(slug, out var slugEntries))
-                        {
-                            var allowedSections = slugEntries
-                                .Select(e => e.Attribute.OptionsSection)
-                                .Where(s => !string.IsNullOrWhiteSpace(s))
-                                .ToHashSet(StringComparer.Ordinal);
-                            if (allowedSections.Count > 0)
-                            {
-                                Assert.True(
-                                    allowedSections.Contains(sectionProp.Name),
-                                    $"{slug}.md JSON example references section '{sectionProp.Name}' which does not match its [ModuleDoc].OptionsSection.");
-                            }
-                        }
-
-                        if (sectionProp.Value.ValueKind == JsonValueKind.Object)
-                        {
-                            ValidateJsonFields(slug, sectionProp.Name, sectionProp.Value, section!.Fields);
-                        }
-                    }
-                }
-
-                if (!isModulesDir)
-                {
-                    continue;
-                }
-
-                foreach (Match keyMatch in Regex.Matches(raw, @"`([A-Z][A-Za-z0-9]+):([A-Z][A-Za-z0-9]+)(?::([A-Z][A-Za-z0-9]+))?`"))
-                {
-                    var sectionName = keyMatch.Groups[1].Value;
-                    if (!sectionsByName.TryGetValue(sectionName, out var section))
+                    if (!sectionsByName.TryGetValue(sectionProp.Name, out var section))
                     {
                         continue;
                     }
 
-                    var fieldName = keyMatch.Groups[2].Value;
-                    var field = section.Fields.FirstOrDefault(f => string.Equals(f.Name, fieldName, StringComparison.Ordinal));
-                    Assert.True(field != null, $"{slug}.md references unknown option '{sectionName}:{fieldName}'.");
-
-                    if (keyMatch.Groups[3].Success)
+                    if (sectionProp.Value.ValueKind == JsonValueKind.Object)
                     {
-                        var subName = keyMatch.Groups[3].Value;
-                        Assert.True(
-                            field!.NestedFields.Any(nf => string.Equals(nf.Name, subName, StringComparison.Ordinal)),
-                            $"{slug}.md references unknown nested option '{sectionName}:{fieldName}:{subName}'.");
+                        ValidateJsonFields(relPath, sectionProp.Name, sectionProp.Value, section.Fields);
                     }
+                }
+            }
+
+            foreach (Match keyMatch in Regex.Matches(raw, @"`([A-Z][A-Za-z0-9]+):([A-Z][A-Za-z0-9]+)(?::([A-Z][A-Za-z0-9]+))?`"))
+            {
+                var sectionName = keyMatch.Groups[1].Value;
+                if (!sectionsByName.TryGetValue(sectionName, out var section))
+                {
+                    continue;
+                }
+
+                var fieldName = keyMatch.Groups[2].Value;
+                var field = section.Fields.FirstOrDefault(f => string.Equals(f.Name, fieldName, StringComparison.Ordinal));
+                Assert.True(field != null, $"{relPath} references unknown option '{sectionName}:{fieldName}'.");
+
+                if (keyMatch.Groups[3].Success)
+                {
+                    var subName = keyMatch.Groups[3].Value;
+                    Assert.True(
+                        field!.NestedFields.Any(nf => string.Equals(nf.Name, subName, StringComparison.Ordinal)),
+                        $"{relPath} references unknown nested option '{sectionName}:{fieldName}:{subName}'.");
                 }
             }
         }
     }
 
     private static void ValidateJsonFields(
-        string slug,
+        string docLabel,
         string prefix,
         JsonElement obj,
         IReadOnlyList<ConfigFieldDescriptor> fields)
@@ -441,7 +363,7 @@ public partial class ModuleDocumentationContractTests
         foreach (var prop in obj.EnumerateObject())
         {
             var field = fields.FirstOrDefault(f => string.Equals(f.Name, prop.Name, StringComparison.Ordinal));
-            Assert.True(field != null, $"{slug}.md JSON example references unknown key '{prefix}:{prop.Name}'.");
+            Assert.True(field != null, $"{docLabel} JSON example references unknown key '{prefix}:{prop.Name}'.");
 
             var isNullable = !field!.ClrType.IsValueType || Nullable.GetUnderlyingType(field.ClrType) != null;
             var kindOk = (prop.Value.ValueKind == JsonValueKind.Null && isNullable) || field.Kind switch
@@ -453,13 +375,13 @@ public partial class ModuleDocumentationContractTests
                 ConfigFieldKind.NestedObject or ConfigFieldKind.StringMap => prop.Value.ValueKind == JsonValueKind.Object,
                 _ => true
             };
-            Assert.True(kindOk, $"{slug}.md JSON example key '{prefix}:{prop.Name}' has kind {prop.Value.ValueKind}, expected {field.Kind}.");
+            Assert.True(kindOk, $"{docLabel} JSON example key '{prefix}:{prop.Name}' has kind {prop.Value.ValueKind}, expected {field.Kind}.");
 
             if (field.Kind == ConfigFieldKind.Integer && prop.Value.ValueKind == JsonValueKind.Number)
             {
                 Assert.True(
                     prop.Value.TryGetInt64(out _),
-                    $"{slug}.md JSON example key '{prefix}:{prop.Name}' must be an integer, found {prop.Value.GetRawText()}.");
+                    $"{docLabel} JSON example key '{prefix}:{prop.Name}' must be an integer, found {prop.Value.GetRawText()}.");
             }
 
             if (prop.Value.ValueKind == JsonValueKind.String)
@@ -474,7 +396,7 @@ public partial class ModuleDocumentationContractTests
                 {
                     Assert.True(
                         Path.IsPathRooted(strVal) || Uri.TryCreate(strVal, UriKind.Absolute, out _),
-                        $"{slug}.md JSON example key '{prefix}:{prop.Name}' must be an absolute path or URL, got '{strVal}'.");
+                        $"{docLabel} JSON example key '{prefix}:{prop.Name}' must be an absolute path or URL, got '{strVal}'.");
                 }
 
                 if (field.Kind == ConfigFieldKind.Enum)
@@ -482,7 +404,7 @@ public partial class ModuleDocumentationContractTests
                     var effectiveEnum = Nullable.GetUnderlyingType(field.ClrType) ?? field.ClrType;
                     Assert.True(
                         Enum.GetNames(effectiveEnum).Contains(strVal, StringComparer.Ordinal),
-                        $"{slug}.md JSON example key '{prefix}:{prop.Name}' has invalid enum value '{strVal}'.");
+                        $"{docLabel} JSON example key '{prefix}:{prop.Name}' has invalid enum value '{strVal}'.");
                 }
                 else if (!string.IsNullOrWhiteSpace(field.AllowedValues))
                 {
@@ -497,14 +419,14 @@ public partial class ModuleDocumentationContractTests
                             : string.Equals(allowed, strVal, StringComparison.OrdinalIgnoreCase));
                         Assert.True(
                             allowedMatch,
-                            $"{slug}.md JSON example key '{prefix}:{prop.Name}' value '{strVal}' not in allowed values [{string.Join(", ", quotedAllowed)}].");
+                            $"{docLabel} JSON example key '{prefix}:{prop.Name}' value '{strVal}' not in allowed values [{string.Join(", ", quotedAllowed)}].");
                     }
                 }
             }
 
             if (prop.Value.ValueKind == JsonValueKind.Number && !string.IsNullOrWhiteSpace(field.Range))
             {
-                ValidateNumericRange(slug, $"{prefix}:{prop.Name}", prop.Value.GetDouble(), field.Range);
+                ValidateNumericRange(docLabel, $"{prefix}:{prop.Name}", prop.Value.GetDouble(), field.Range);
             }
 
             if (prop.Value.ValueKind == JsonValueKind.Array)
@@ -527,10 +449,10 @@ public partial class ModuleDocumentationContractTests
                             {
                                 Assert.True(
                                     elem.TryGetProperty(requiredItemField.Name, out _),
-                                    $"{slug}.md JSON example '{prefix}:{prop.Name}[]' is missing required item field '{requiredItemField.Name}'.");
+                                    $"{docLabel} JSON example '{prefix}:{prop.Name}[]' is missing required item field '{requiredItemField.Name}'.");
                             }
 
-                            ValidateJsonFields(slug, $"{prefix}:{prop.Name}[]", elem, field.ItemFields);
+                            ValidateJsonFields(docLabel, $"{prefix}:{prop.Name}[]", elem, field.ItemFields);
                         }
                     }
                 }
@@ -547,13 +469,13 @@ public partial class ModuleDocumentationContractTests
                 }
                 else if (field.NestedFields.Count > 0)
                 {
-                    ValidateJsonFields(slug, $"{prefix}:{prop.Name}", prop.Value, field.NestedFields);
+                    ValidateJsonFields(docLabel, $"{prefix}:{prop.Name}", prop.Value, field.NestedFields);
                 }
             }
         }
     }
 
-    private static void ValidateNumericRange(string slug, string keyPath, double numVal, string range)
+    private static void ValidateNumericRange(string docLabel, string keyPath, double numVal, string range)
     {
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         var spanMatch = Regex.Match(range, @"^(-?\d+(?:\.\d+)?)\.\.(-?\d+(?:\.\d+)?)$");
@@ -561,7 +483,7 @@ public partial class ModuleDocumentationContractTests
         {
             var min = double.Parse(spanMatch.Groups[1].Value, inv);
             var max = double.Parse(spanMatch.Groups[2].Value, inv);
-            Assert.True(numVal >= min && numVal <= max, $"{slug}.md key '{keyPath}' value {numVal} outside range {range}.");
+            Assert.True(numVal >= min && numVal <= max, $"{docLabel} key '{keyPath}' value {numVal} outside range {range}.");
             return;
         }
 
@@ -581,6 +503,6 @@ public partial class ModuleDocumentationContractTests
             "<" => numVal < bound,
             _ => true
         };
-        Assert.True(ok, $"{slug}.md key '{keyPath}' value {numVal} violates range {range}.");
+        Assert.True(ok, $"{docLabel} key '{keyPath}' value {numVal} violates range {range}.");
     }
 }

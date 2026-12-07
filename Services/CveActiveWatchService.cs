@@ -17,7 +17,6 @@ namespace abaci_bot.Services;
     DisplayName = "Active CVE Watch",
     Summary = "Periodically scans package catalog against OSV and NVD to file and update security tracking issues.",
     OptionsSection = "CveActiveWatch",
-    AdvancedDocPath = "../advanced/cve-scanning.md",
     Triggers = ["schedule (CheckIntervalHours)"],
     Writes = ["issues", "comments", "labels"],
     Permissions = ["Issues: read & write", "Contents: read"],
