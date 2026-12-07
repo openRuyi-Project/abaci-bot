@@ -77,7 +77,7 @@ and prepare the persistent state directory.
    ```bash
    mkdir -p state
    sudo chown 1654:1654 state
-   sudo chown 1654:1654 appsettings.json && chmod 600 appsettings.json
+   sudo chown 1654:1654 appsettings.json && sudo chmod 600 appsettings.json
    ```
 
 ### Start the service

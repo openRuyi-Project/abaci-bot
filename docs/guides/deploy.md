@@ -55,7 +55,8 @@ Register one GitHub App per organization.
 
 ## Deploy with Docker Compose
 
-Run the official container image as non-root user `1654:1654`.
+Run the official container image as non-root user `1654:1654`. Using `env_file` with
+`required: false` requires Docker Compose v2.24 or later.
 
 1. Create `/opt/abaci-bot/` with `appsettings.json` (see [Configure the bot](configure.md)), a
    `chmod 600` `.env` file containing `GitHubApp__AppId`, `GitHubApp__InstallationId`,
@@ -98,7 +99,7 @@ Run the official container image as non-root user `1654:1654`.
    ```bash
    mkdir -p state
    sudo chown 1654:1654 state
-   sudo chown 1654:1654 appsettings.json && chmod 600 appsettings.json
+   sudo chown 1654:1654 appsettings.json && sudo chmod 600 appsettings.json
    chmod 600 .env
    ```
 
@@ -119,34 +120,41 @@ Run the official container image as non-root user `1654:1654`.
 For bare-metal Fedora 45 hosts, install native tools, download the release binary, and configure a
 systemd unit plus Nginx TLS.
 
-1. Install host dependencies and create a dedicated service user:
+1. Install host dependencies and create a dedicated service user (`abaci`). Keep `/opt/abaci-bot`
+   owned by `root:abaci` (`750`) so the service user reads binaries and configuration without owning
+   them, and grant `abaci:abaci` ownership on `/var/lib/abaci-bot` for state:
 
    ```bash
    sudo dnf install -y --setopt=install_weak_deps=False curl libabigail rpm cpio libicu
    sudo useradd -r -s /sbin/nologin -d /opt/abaci-bot abaci
    sudo mkdir -p /opt/abaci-bot /var/lib/abaci-bot
-   sudo chown -R abaci:abaci /opt/abaci-bot /var/lib/abaci-bot
+   sudo chown root:abaci /opt/abaci-bot && sudo chmod 750 /opt/abaci-bot
+   sudo chown abaci:abaci /var/lib/abaci-bot && sudo chmod 750 /var/lib/abaci-bot
    ```
 
-2. Download the self-contained Linux x64 binary from GitHub Releases and make it executable:
+2. Download the self-contained Linux x64 binary into a writable directory and install it into
+   `/opt/abaci-bot/abaci-bot`:
 
    ```bash
-   gh release download -R openRuyi-Project/abaci-bot -p abaci-bot -D /opt/abaci-bot
-   sudo chmod 755 /opt/abaci-bot/abaci-bot
-   sudo chown abaci:abaci /opt/abaci-bot/abaci-bot
+   gh release download -R openRuyi-Project/abaci-bot -p abaci-bot -D /tmp/abaci-bot-release
+   sudo install -o root -g abaci -m 750 /tmp/abaci-bot-release/abaci-bot /opt/abaci-bot/abaci-bot
+   rm -rf /tmp/abaci-bot-release
    ```
 
    To build from source instead, run
-   `dotnet publish abaci-bot.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -o /opt/abaci-bot`.
+   `dotnet publish abaci-bot.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -o /tmp/abaci-bot-publish`
+   and install `/tmp/abaci-bot-publish/abaci-bot` with `sudo install -o root -g abaci -m 750`.
 
-3. Create `/opt/abaci-bot/appsettings.json` (see
+3. Create `appsettings.json` (see
    [Create a minimal configuration file](configure.md#create-a-minimal-configuration-file)) and
-   `/etc/default/abaci-bot` with your `GitHubApp__*` credentials (include `GitHubApp__TeamName` if
-   it is not in `appsettings.json`), then restrict permissions:
+   `abaci-bot.env` (containing your `GitHubApp__*` credentials, including `GitHubApp__TeamName` if
+   it is not in `appsettings.json`) in your working directory, then install both with restricted
+   permissions:
 
    ```bash
-   sudo chown abaci:abaci /opt/abaci-bot/appsettings.json && sudo chmod 600 /opt/abaci-bot/appsettings.json
-   sudo chown root:abaci /etc/default/abaci-bot && sudo chmod 640 /etc/default/abaci-bot
+   sudo install -o root -g abaci -m 640 appsettings.json /opt/abaci-bot/appsettings.json
+   sudo install -o root -g abaci -m 640 abaci-bot.env /etc/default/abaci-bot
+   rm -f abaci-bot.env
    ```
 
 4. Create `/etc/systemd/system/abaci-bot.service` and enable it:
@@ -156,6 +164,8 @@ systemd unit plus Nginx TLS.
    Description=abaci-bot GitHub governance daemon
    After=network.target network-online.target
    Wants=network-online.target
+   StartLimitIntervalSec=300
+   StartLimitBurst=5
 
    [Service]
    Type=simple
@@ -165,7 +175,7 @@ systemd unit plus Nginx TLS.
    ExecStart=/opt/abaci-bot/abaci-bot
    Restart=always
    RestartSec=10
-   KillMode=process
+   KillMode=mixed
    TimeoutStopSec=60
    LimitNOFILE=65536
    ProtectSystem=full
