@@ -2080,7 +2080,7 @@ public class PackageUpdateServiceTests
             Arg.Is<string[]>(labels =>
                 labels.Contains(GitHubLabels.AutoUpdate) &&
                 labels.Contains(GitHubLabels.StatusStaleExempt) &&
-                labels.Contains(GitHubLabels.AutoUpdateRust)),
+                labels.Contains(GitHubLabels.AutoUpdateRustCrate)),
             Arg.Any<CancellationToken>());
     }
 

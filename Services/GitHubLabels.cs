@@ -80,6 +80,6 @@ public static class GitHubLabels
 
     // 12. Automated package updates & upstream supply chain
     public const string AutoUpdate = "Auto-Update";
-    public const string AutoUpdateRust = "Auto-Update: Rust";
+    public const string AutoUpdateRustCrate = "Auto-Update: rustcrate";
     public const string AutoUpdateBlocked = "Auto-Update: Blocked";
 }
