@@ -38,7 +38,7 @@ freshness group and is never stripped automatically.
 | `AI Assistance` | Standalone | AI Assistance |
 | `Auto-Update` | Standalone | Package Updates |
 | `Auto-Update: Blocked` | Standalone | Package Updates |
-| `Auto-Update: Rust` | Standalone | Package Updates |
+| `Auto-Update: rustcrate` | Standalone | Package Updates |
 | `BuildSystem: autotools` | Standalone | Build System |
 | `BuildSystem: cmake` | Standalone | Build System |
 | `BuildSystem: golang` | Standalone | Build System |
@@ -166,7 +166,7 @@ gh label create "Rebuild: 5001+" --repo "$REPO" --color "e99695" --description "
 
 # Automated package updates
 gh label create "Auto-Update" --repo "$REPO" --color "0366d6" --description "Pull request automatically created for package updates." --force
-gh label create "Auto-Update: Rust" --repo "$REPO" --color "dea584" --description "Pull request automatically created for Rust crate updates." --force
+gh label create "Auto-Update: rustcrate" --repo "$REPO" --color "dea584" --description "Pull request automatically created for Rust crate updates." --force
 gh label create "Auto-Update: Blocked" --repo "$REPO" --color "d73a4a" --description "Package updates blocked due to repeated CI failures or post-merge OBS failures." --force
 ```
 

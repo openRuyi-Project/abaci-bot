@@ -451,7 +451,7 @@ public class GitHubPackageUpdatePublisher : IPackageUpdatePublisher
         };
         if (candidate.Origin == CandidateOrigin.RustCrate)
         {
-            labels.Add(GitHubLabels.AutoUpdateRust);
+            labels.Add(GitHubLabels.AutoUpdateRustCrate);
         }
 
         return labels.ToArray();

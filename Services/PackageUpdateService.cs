@@ -28,7 +28,7 @@ public class PackageUpdateService : BackgroundService
     public static IReadOnlyCollection<string> ManagedLabels { get; } =
     [
         GitHubLabels.AutoUpdate,
-        GitHubLabels.AutoUpdateRust,
+        GitHubLabels.AutoUpdateRustCrate,
         GitHubLabels.AutoUpdateBlocked,
         GitHubLabels.StatusStaleExempt
     ];
@@ -257,7 +257,7 @@ public class PackageUpdateService : BackgroundService
         var requiredLabels = new (string Name, string Color, string Description)[]
         {
             (GitHubLabels.AutoUpdate, "0366d6", "Pull requests automatically created for package updates"),
-            (GitHubLabels.AutoUpdateRust, "dea584", "Pull requests automatically created for Rust crate updates"),
+            (GitHubLabels.AutoUpdateRustCrate, "dea584", "Pull requests automatically created for Rust crate updates"),
             (GitHubLabels.AutoUpdateBlocked, "d73a4a", "Package updates blocked due to repeated CI failures or post-merge OBS failures"),
             (GitHubLabels.StatusStaleExempt, "ffffff", "Exempt from automatic stale closure")
         };
@@ -924,7 +924,7 @@ public class PackageUpdateService : BackgroundService
         if (!string.IsNullOrWhiteSpace(branchPackageName) &&
             branchPackageName.StartsWith("rust-", StringComparison.OrdinalIgnoreCase))
         {
-            expected.Add(GitHubLabels.AutoUpdateRust);
+            expected.Add(GitHubLabels.AutoUpdateRustCrate);
         }
 
         var missing = discoveredViaPrefixFallback && existing.Count == 0

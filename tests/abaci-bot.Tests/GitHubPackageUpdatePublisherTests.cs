@@ -439,7 +439,7 @@ public class GitHubPackageUpdatePublisherTests
         Assert.Equal(77, res.PullRequestNumber);
 
         await gitHubMock.Received(1).AddLabelsAsync(
-            "owner", "repo", 77, Arg.Is<string[]>(labels => labels.Contains(GitHubLabels.AutoUpdateRust)), Arg.Any<CancellationToken>());
+            "owner", "repo", 77, Arg.Is<string[]>(labels => labels.Contains(GitHubLabels.AutoUpdateRustCrate) && labels.Contains("Auto-Update: rustcrate")), Arg.Any<CancellationToken>());
     }
 
     [Theory]
@@ -539,7 +539,7 @@ public class GitHubPackageUpdatePublisherTests
             88,
             Arg.Is<string[]>(labels =>
                 labels.Contains(GitHubLabels.AutoUpdate) &&
-                labels.Contains(GitHubLabels.AutoUpdateRust) &&
+                labels.Contains(GitHubLabels.AutoUpdateRustCrate) &&
                 !labels.Contains(GitHubLabels.StatusStaleExempt)),
             Arg.Any<CancellationToken>());
 
